@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactECharts from './Chart';
 import { Activity, ArrowDownToLine, BarChart3, Check, ChevronRight, CircleAlert, Database, RefreshCw, Search, Settings2, ShieldCheck, Sparkles } from 'lucide-react';
-import { api } from './api';
+import { api, formatApiError } from './api';
 import { normalizedHistorySeries } from './history';
 import type { Advice, Analysis, DataSourceHealthResponse, FundHistory, FundRow, Holding, Portfolio } from './types';
 
@@ -280,7 +280,7 @@ function App() {
       const response = await fetch('/api/export/markdown');
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        throw new Error(payload.detail || `导出失败（${response.status}）`);
+        throw new Error(formatApiError(payload, response.status));
       }
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement('a');
@@ -294,13 +294,34 @@ function App() {
 
   const generateAdvice = async () => {
     if (!selectedRow) return;
+    const targetCode = selectedRow.代码;
     setBusy(true); setError('');
-    try { setAdvice(await api.advice(selectedRow.代码, apiKey, provider)); }
-    catch (err) { setError(readableError(err)); }
+    try {
+      const result = await api.advice(targetCode, apiKey, provider);
+      if (selectedCodeRef.current === targetCode) setAdvice(result);
+    } catch (err) { setError(readableError(err)); }
     finally { setBusy(false); }
   };
 
   const draftKey = (index: number, key: keyof Holding) => `${index}:${String(key)}`;
+
+  const removeDraftRow = (removeIndex: number) => {
+    if (draftHoldings.length <= 1) return;
+    setDirty(true);
+    setDraftHoldings((current) => current.filter((_, rowIndex) => rowIndex !== removeIndex));
+    setDraftText((current) => {
+      const next: Record<string, string> = {};
+      for (const [key, value] of Object.entries(current)) {
+        const sep = key.indexOf(':');
+        if (sep < 0) continue;
+        const rowIndex = Number(key.slice(0, sep));
+        const field = key.slice(sep + 1);
+        if (rowIndex < removeIndex) next[key] = value;
+        else if (rowIndex > removeIndex) next[`${rowIndex - 1}:${field}`] = value;
+      }
+      return next;
+    });
+  };
 
   const updateDraft = (index: number, key: keyof Holding, value: string) => {
     setDirty(true);
@@ -332,9 +353,10 @@ function App() {
   const simulatedRow = selectedRow?.数据来源 === '模拟数据' || Boolean(history?.synthetic);
   const metricsUsable = Boolean(selectedRow) && !simulatedRow && history?.metrics_available !== false && selectedRow?.指标可用 !== false;
 
-  // 区间收益必须跟着按钮走：此前无论选「近 1 月 / 近 3 年」都显示近一年数字。
+  // 区间收益必须跟着按钮走：此前无论选「近 1 月 / 近 3 年」都显示近一年数字；未满所选区间时标为不可用。
   const intervalReturn = useMemo(() => {
     if (!metricsUsable) return null;
+    if (period > 0 && history?.truncated) return null;
     const nav = history?.nav || [];
     if (nav.length >= 2) {
       const first = Number(nav[0].nav);
@@ -342,7 +364,7 @@ function App() {
       if (Number.isFinite(first) && Number.isFinite(last) && first > 0) return (last / first - 1) * 100;
       return null;
     }
-    if (!selectedRow) return null;
+    if (!selectedRow || history) return null;
     const fallback = period === 30 ? selectedRow.近1月收益率 : period === 90 ? selectedRow.近3月收益率 : period === 365 ? selectedRow.近1年收益率 : null;
     return valueNumber(fallback);
   }, [history, period, selectedRow, metricsUsable]);
@@ -402,7 +424,7 @@ function App() {
         <span className="brand-seal"><BarChart3 size={17} /></span>
         <span><strong>基金观察</strong><small>本地组合分析</small></span>
       </a>
-      <span className="shell-chip version-chip">v0.6.1 · React 工作台</span>
+      <span className="shell-chip version-chip">v0.6.2 · React 工作台</span>
       <span className="shell-crumb">我的分析 <ChevronRight size={13} /> {views[view]}</span>
       {synthetic && <span className={`shell-chip ${analysis?.offline_demo ? 'demo' : ''}`}>{dataMode} · 虚构合成组合</span>}
       <span className="shell-chip">{analysis?.summary.as_of ? `数据日期 ${analysis.summary.as_of}` : '数据日期不可用'}</span>
@@ -425,7 +447,7 @@ function App() {
 
       {synthetic && <div className="synthetic-banner"><span className="banner-mark">i</span><div><strong>当前组合为虚构合成示例</strong><span>持仓金额和收益只用于演示；每只基金的净值来源、日期与指标可用性以表格和来源卡为准。</span></div><button className="text-action" onClick={() => setEditing(true)}>编辑示例</button></div>}
       {!synthetic && mockRowCount > 0 && <div className="synthetic-banner"><span className="banner-mark">i</span><div><strong>有 {mockRowCount} / {analysis?.rows.length || 0} 只基金使用模拟净值</strong><span>这些行的收益、回撤、波动、夏普与评分显示为不可用，持仓金额按你录入的快照保留，不按模拟净值推算。</span></div></div>}
-      {(error || notice) && <div className={error ? 'fund-alert danger-alert' : 'fund-alert success-alert'} role={error ? 'alert' : 'status'}>{error ? <CircleAlert size={16} /> : <Check size={16} />}{error || notice}{error && <button onClick={() => { void load(); setHistoryReload((value) => value + 1); }} disabled={busy}>重新读取</button>}<button onClick={() => { setError(''); setNotice(''); }} aria-label="关闭提示">×</button></div>}
+      {(error || notice) && <div className={error ? 'fund-alert danger-alert' : 'fund-alert success-alert'} role={error ? 'alert' : 'status'}>{error ? <CircleAlert size={16} /> : <Check size={16} />}<span className="fund-alert-text">{error || notice}</span>{error && <button type="button" className="fund-alert-action" onClick={() => { void load(); setHistoryReload((value) => value + 1); }} disabled={busy}>重新读取</button>}<button type="button" className="fund-alert-close" onClick={() => { setError(''); setNotice(''); }} aria-label="关闭提示">×</button></div>}
 
       {loading ? <div className="fund-loading"><Activity size={22} /><span>正在读取净值与来源信息…</span></div> : !analysis ? <div className="fund-empty"><Database size={26} /><strong>当前没有可显示的数据</strong><span>检查数据源状态后重试。</span><button className="fund-button filled" onClick={() => void load()}>重新加载</button></div> : <>
         {view === 'portfolio' && <section className="fund-stack">
@@ -442,12 +464,13 @@ function App() {
           <section className="fund-panel table-panel">
             <div className="table-toolbar"><PanelTitle title="持有基金" note="选择一行查看绩效、来源和计算说明" /><div className="filters"><label className="search-box"><Search size={15} /><input aria-label="搜索基金" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索名称或代码" /></label><select aria-label="基金类型筛选" value={fundType} onChange={(event) => setFundType(event.target.value)}><option>全部</option>{[...new Set(analysis.rows.map((row) => row.基金类型))].filter(Boolean).map((item) => <option key={item}>{item}</option>)}</select><button className="fund-button outline small-button" onClick={() => setEditing(!editing)}><Settings2 size={14} />{editing ? '收起编辑' : '编辑持仓'}</button></div></div>
             {editing && <div className="holdings-editor"><div className="editor-heading"><strong>编辑当前会话的持仓</strong><span>刷新或重新打开应用后恢复合成示例，当前版本不写入本地文件。</span></div>
-              <div className="table-overflow"><table className="holdings-table"><thead><tr><th>基金</th><th>代码</th><th>持有金额</th><th>持有收益率 %</th><th>累计收益</th></tr></thead><tbody>{draftHoldings.map((holding, index) => <tr key={`${holding.code}-${index}`}>
+              <div className="table-overflow"><table className="holdings-table"><thead><tr><th>基金</th><th>代码</th><th>持有金额</th><th>持有收益率 %</th><th>累计收益</th><th>操作</th></tr></thead><tbody>{draftHoldings.map((holding, index) => <tr key={`${holding.code}-${index}`}>
                 <td><input aria-label={`第 ${index + 1} 行基金名称`} value={holding.name} onChange={(event) => updateDraft(index, 'name', event.target.value)} /></td>
                 <td><input aria-label={`第 ${index + 1} 行基金代码`} value={holding.code} onChange={(event) => updateDraft(index, 'code', event.target.value)} /></td>
                 <td><input aria-label={`第 ${index + 1} 行持有金额`} type="text" inputMode="decimal" value={draftText[draftKey(index, 'amount')] ?? String(holding.amount)} onChange={(event) => updateDraft(index, 'amount', event.target.value)} /></td>
                 <td><input aria-label={`第 ${index + 1} 行持有收益率`} type="text" inputMode="decimal" value={draftText[draftKey(index, 'hold_ret')] ?? String(holding.hold_ret)} onChange={(event) => updateDraft(index, 'hold_ret', event.target.value)} /></td>
                 <td><input aria-label={`第 ${index + 1} 行累计收益`} type="text" inputMode="decimal" value={draftText[draftKey(index, 'cum_profit')] ?? String(holding.cum_profit)} onChange={(event) => updateDraft(index, 'cum_profit', event.target.value)} /></td>
+                <td><button type="button" className="fund-button outline small-button" disabled={draftHoldings.length <= 1 || busy} title={draftHoldings.length <= 1 ? '至少保留一只基金' : undefined} aria-label={`删除第 ${index + 1} 行`} onClick={() => removeDraftRow(index)}>删除</button></td>
               </tr>)}</tbody></table></div>
               <div className="editor-actions"><button className="fund-button outline" onClick={() => { setDirty(true); setDraftHoldings([...draftHoldings, { code: '', name: '', amount: 0, hold_ret: 0, cum_profit: 0 }]); }}>添加一行</button><button className="fund-button outline" disabled={busy} onClick={() => void resetPortfolio()}>恢复示例</button><button className="fund-button filled" disabled={busy} onClick={() => void savePortfolio()}>保存到本次运行</button></div>
             </div>}
@@ -472,7 +495,7 @@ function App() {
               </section>
               <section className="fund-panel advice-panel"><div className="chart-header"><PanelTitle title="AI 辅助说明" note="只对当前选择的基金生成" /><Sparkles size={17} /></div>
                 <div className="key-form"><label>AI 服务商<select value={provider} onChange={(event) => setProvider(event.target.value as typeof provider)}><option value="glm">智谱 GLM</option><option value="dashscope">阿里云百炼</option></select></label><label>本次会话 API Key<input type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder="留空使用本地说明" /></label><button className="fund-button filled" disabled={busy} onClick={() => void generateAdvice()}>{busy ? '正在生成…' : apiKey ? '生成辅助说明' : '查看本地回退说明'}</button></div>
-                {advice && <div className="advice-result"><div className="advice-mode"><span>{advice.mode === 'ai' ? 'AI 生成' : '本地规则回退'}</span><SourceBadge value={advice.mode === 'ai' ? 'AI' : '模拟数据'} /></div><strong>{advice.short}</strong><p>{advice.detail}</p><small>{advice.disclaimer}</small></div>}
+                {advice && advice.code === selectedRow.代码 && <div className="advice-result"><div className="advice-mode"><span>{advice.mode === 'ai' ? 'AI 生成' : '本地规则回退'}</span><SourceBadge value={advice.mode === 'ai' ? 'AI' : '模拟数据'} /></div><strong>{advice.short}</strong><p>{advice.detail}</p><small>{advice.disclaimer}</small></div>}
               </section>
             </div>
           </>}
@@ -510,7 +533,7 @@ function App() {
             <dt>近一年收益</dt><dd>{formatPercent(selectedRow.近1年收益率)}</dd>
             <dt>最大回撤</dt><dd>{formatPercent(selectedRow.近1年最大回撤)}</dd>
             <dt>持有金额</dt><dd>{formatMoney(selectedRow.当前持有金额)}</dd>
-            <dt>相对评分</dt><dd>{valueNumber(selectedRow['综合评分(0-10)'])?.toFixed(1) || '不可用'} / 10</dd>
+            <dt>相对评分</dt><dd>{valueNumber(selectedRow['综合评分(0-10)']) !== null ? `${valueNumber(selectedRow['综合评分(0-10)'])!.toFixed(1)} / 10` : '不可用'}</dd>
           </dl>
           <button className="fund-button outline small-button" style={{ marginTop: 9 }} onClick={() => go('analysis', selectedRow.代码)}>查看收益与风险</button>
         </div>}
@@ -559,7 +582,7 @@ function FundTable({ rows, selectedCode, onSelect }: { rows: FundRow[]; selected
   return <div className="table-overflow"><table className="fund-table"><thead><tr><th>基金</th><th>数据来源</th><th>最新净值日期</th><th>近一年收益</th><th>最大回撤</th><th>持有金额</th><th>评分</th></tr></thead><tbody>{rows.map((row) => <tr className={row.代码 === selectedCode ? 'selected-row' : ''} key={row.代码} tabIndex={0} aria-current={row.代码 === selectedCode ? 'true' : undefined} aria-label={`查看 ${row.基金名称} ${row.代码} 的绩效分析`}
     onClick={() => onSelect(row)}
     onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(row); } }}>
-    <td><strong>{row.基金名称}</strong><small>{row.代码} · {row.基金类型}</small></td><td><SourceBadge value={row.数据来源} /></td><td>{row.最新净值日期 || '不可用'}</td><td className={valueNumber(row.近1年收益率) === null ? '' : valueNumber(row.近1年收益率)! >= 0 ? 'return-up' : 'return-down'}>{formatPercent(row.近1年收益率)}</td><td>{formatPercent(row.近1年最大回撤)}</td><td>{formatMoney(row.当前持有金额)}</td><td>{valueNumber(row['综合评分(0-10)'])?.toFixed(1) || '不可用'}</td>
+    <td><strong>{row.基金名称}</strong><small>{row.代码} · {row.基金类型}</small></td><td><SourceBadge value={row.数据来源} /></td><td>{row.最新净值日期 || '不可用'}</td><td className={valueNumber(row.近1年收益率) === null ? '' : valueNumber(row.近1年收益率)! >= 0 ? 'return-up' : 'return-down'}>{formatPercent(row.近1年收益率)}</td><td>{formatPercent(row.近1年最大回撤)}</td><td>{formatMoney(row.当前持有金额)}</td><td>{valueNumber(row['综合评分(0-10)']) !== null ? valueNumber(row['综合评分(0-10)'])!.toFixed(1) : '不可用'}</td>
   </tr>)}</tbody></table></div>;
 }
 

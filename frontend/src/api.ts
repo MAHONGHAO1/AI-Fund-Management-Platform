@@ -1,5 +1,33 @@
 import type { Advice, Analysis, DataSourceHealthResponse, FundHistory, FundRow, Holding, Portfolio } from './types';
 
+export function formatApiError(payload: unknown, status: number): string {
+  if (typeof payload === 'string' && payload.trim()) return payload;
+  if (payload && typeof payload === 'object' && 'detail' in payload) {
+    const detail = (payload as { detail: unknown }).detail;
+    if (typeof detail === 'string' && detail.trim()) return detail;
+    if (Array.isArray(detail) && detail.length > 0) {
+      const messages = detail
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object') {
+            const rawMsg = String((item as { msg?: unknown }).msg || '输入格式有误').replace(/^Value error,\s*/i, '');
+            const loc = Array.isArray((item as { loc?: unknown }).loc)
+              ? (item as { loc: unknown[] }).loc.filter((part) => part !== 'body')
+              : [];
+            if (loc[0] === 'holdings' && typeof loc[1] === 'number') {
+              return `第 ${loc[1] + 1} 行：${rawMsg}`;
+            }
+            return rawMsg;
+          }
+          return String(item);
+        })
+        .filter(Boolean);
+      if (messages.length > 0) return messages.join('；');
+    }
+  }
+  return `请求失败（${status}）`;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,
@@ -7,7 +35,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
   const contentType = response.headers.get('content-type') || '';
   const payload = contentType.includes('application/json') ? await response.json() : await response.text();
-  if (!response.ok) throw new Error(typeof payload === 'string' ? payload : payload.detail || `请求失败（${response.status}）`);
+  if (!response.ok) throw new Error(formatApiError(payload, response.status));
   return payload as T;
 }
 

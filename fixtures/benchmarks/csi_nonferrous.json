@@ -3,6 +3,8 @@
  "kind": "benchmark_nav",
  "key": "中证有色金属",
  "as_of": "2026-11-18",
+ "window_years": 5,
+ "capped": true,
  "row_count": 1211,
  "rows_sha256": "5917cc99222504b28a527c55b33b2b6c6a0123da2ffd696271fb474c5dc8837f",
  "source": {

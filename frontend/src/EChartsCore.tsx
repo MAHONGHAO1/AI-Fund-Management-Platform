@@ -34,7 +34,7 @@ export default function EChartsCore({ option, style, label, lazyUpdate }: Props)
 
   // 用合并模式而不是 notMerge：每渲染都全量重绘会让曲线闪一下，也白扔掉 ECharts 的 diff。
   useEffect(() => {
-    chartRef.current?.setOption(option as EChartsCoreOption, { lazyUpdate });
+    chartRef.current?.setOption(option as EChartsCoreOption, { lazyUpdate, replaceMerge: ['series'] });
   }, [option, lazyUpdate]);
 
   return <div ref={elementRef} role="img" aria-label={label || '数据图表'} style={style} />;

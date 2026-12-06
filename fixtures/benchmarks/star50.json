@@ -3,6 +3,8 @@
  "kind": "benchmark_nav",
  "key": "科创50",
  "as_of": "2026-11-18",
+ "window_years": 5,
+ "capped": true,
  "row_count": 1211,
  "rows_sha256": "afe2be51408cb35bfe39ed8a26666dda30a0a5d27233fac8adfe1b23abf3feda",
  "source": {

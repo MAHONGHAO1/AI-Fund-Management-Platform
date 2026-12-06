@@ -4,23 +4,42 @@ export interface NavPoint {
 }
 
 /**
- * Align NAV and benchmark by date and rebase each series to 100 at its first
- * point. Raw NAV (~1.9) and index levels (~4500) cannot share one axis without
- * making the fund curve look flat; normalized values keep both readable.
- * A series with a missing or zero starting point stays null instead of being
- * silently rebased to a different date.
+ * Align NAV and benchmark by date and rebase both series to 100 at their first
+ * common valid date (or rebase NAV alone when no benchmark is supplied).
+ * Raw NAV (~1.9) and index levels (~4500) cannot share one axis without making
+ * the fund curve look flat; anchoring on the first common date keeps both
+ * curves starting at 100 on the same trading day.
  */
 export function normalizedHistorySeries(nav: NavPoint[], benchmark: NavPoint[]) {
   const navByDate = new Map(nav.map((point) => [point.date, Number(point.nav)]));
   const benchmarkByDate = new Map(benchmark.map((point) => [point.date, Number(point.nav)]));
   const dates = [...new Set([...navByDate.keys(), ...benchmarkByDate.keys()])].sort();
 
+  const isValidBase = (value: number | undefined): value is number =>
+    value !== undefined && Number.isFinite(value) && value !== 0;
+
   const baseOf = (points: NavPoint[]) => {
     const value = points.length ? Number(points[0].nav) : NaN;
-    return Number.isFinite(value) && value !== 0 ? value : null;
+    return isValidBase(value) ? value : null;
   };
-  const navBase = baseOf(nav);
-  const benchmarkBase = baseOf(benchmark);
+
+  let navBase: number | null = null;
+  let benchmarkBase: number | null = null;
+  if (nav.length > 0 && benchmark.length > 0) {
+    const commonDate = dates.find(
+      (date) => isValidBase(navByDate.get(date)) && isValidBase(benchmarkByDate.get(date)),
+    );
+    if (commonDate !== undefined) {
+      navBase = navByDate.get(commonDate)!;
+      benchmarkBase = benchmarkByDate.get(commonDate)!;
+    } else {
+      navBase = baseOf(nav);
+      benchmarkBase = null;
+    }
+  } else if (nav.length > 0) {
+    navBase = baseOf(nav);
+  }
+
   const rebase = (value: number | undefined, base: number | null) => {
     if (value === undefined || base === null || !Number.isFinite(value)) return null;
     return Number(((value / base) * 100).toFixed(4));

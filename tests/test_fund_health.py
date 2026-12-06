@@ -92,9 +92,10 @@ def test_load_nav_series_records_every_attempt(isolated_log):
 
     rows = fund_health.load_entries()
     assert [(item["source"], item["ok"]) for item in rows] == [
-        ("东方财富", False), ("AkShare", False), ("模拟数据", False)]
+        ("东方财富", False), ("AkShare", False)]
     assert all(item["code"] == "123456" for item in rows)
     assert rows[0]["reason"] == "接口 500"
+    assert all(item["source"] != "模拟数据" for item in fund_health.summarize())
 
 
 def test_load_nav_series_records_success(isolated_log):

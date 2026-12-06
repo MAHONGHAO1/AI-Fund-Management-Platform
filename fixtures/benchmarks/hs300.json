@@ -3,6 +3,8 @@
  "kind": "benchmark_nav",
  "key": "沪深300",
  "as_of": "2026-11-18",
+ "window_years": 5,
+ "capped": true,
  "row_count": 1211,
  "rows_sha256": "e05a25644ee283d4a9eb5c51786743a4521d73cb7167c28f846fa18fb0dd10e2",
  "source": {

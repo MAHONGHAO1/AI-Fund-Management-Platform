@@ -68,6 +68,7 @@ def update_portfolio(holdings: Any) -> dict:
     with _LOCK:
         _PORTFOLIO["holdings"] = normalized
         _PORTFOLIO["synthetic"] = False
+        _PORTFOLIO["auto_update_holdings"] = False
         _PORTFOLIO["refresh_token"] += 1
         return get_portfolio()
 
@@ -77,6 +78,7 @@ def reset_portfolio() -> dict:
         _PORTFOLIO["holdings"] = advisor.default_holdings()
         _PORTFOLIO["synthetic"] = True
         _PORTFOLIO["snapshot_date"] = advisor.default_snapshot_date()
+        _PORTFOLIO["auto_update_holdings"] = True
         _PORTFOLIO["refresh_token"] += 1
         return get_portfolio()
 
@@ -100,21 +102,38 @@ def analysis_rows() -> list[dict]:
 
 
 def analysis_summary(rows: list[dict]) -> dict:
-    finite_amounts = [float(row.get("当前持有金额") or 0) for row in rows]
-    finite_profits = [float(row.get("累计收益") or 0) for row in rows]
-    scores = [float(row["综合评分(0-10)"]) for row in rows if row.get("综合评分(0-10)") is not None]
+    finite_amounts = [
+        value for value in (advisor.to_float(row.get("当前持有金额")) for row in rows)
+        if math.isfinite(value)
+    ]
+    finite_profits = [
+        value for value in (advisor.to_float(row.get("累计收益")) for row in rows)
+        if math.isfinite(value)
+    ]
+    scores = [
+        value for value in (advisor.to_float(row.get("综合评分(0-10)")) for row in rows)
+        if math.isfinite(value)
+    ]
     sources: dict[str, int] = {}
     for row in rows:
         source = str(row.get("数据来源") or "未知")
         sources[source] = sources.get(source, 0) + 1
-    return {
+    return public_value({
         "fund_count": len(rows),
         "total_amount": round(sum(finite_amounts), 2),
         "total_profit": round(sum(finite_profits), 2),
         "average_score": round(sum(scores) / len(scores), 2) if scores else None,
         "source_counts": sources,
         "as_of": max((str(row.get("最新净值日期") or "") for row in rows), default="") or None,
-    }
+    })
+
+
+def _series_records(frame: pd.DataFrame) -> list[dict[str, Any]]:
+    if frame.empty:
+        return []
+    formatted = frame[["date", "nav"]].copy()
+    formatted["date"] = pd.to_datetime(formatted["date"]).dt.strftime("%Y-%m-%d")
+    return formatted.to_dict(orient="records")
 
 
 def fund_history(code: str, days: int = 365) -> dict:
@@ -144,16 +163,34 @@ def fund_history(code: str, days: int = 365) -> dict:
             benchmark_key, state["refresh_token"], lookback
         )
         benchmark_source = benchmark_provenance.as_dict()
+
+    truncated = False
     if days > 0:
-        cutoff = available_end - pd.Timedelta(days=days)
-        nav = nav.loc[nav["date"] >= cutoff]
-        if not benchmark.empty:
-            benchmark = benchmark.loc[benchmark["date"] >= cutoff]
+        target_date = available_end - pd.Timedelta(days=days)
+        base_candidates = nav.loc[nav["date"] <= target_date]
+        truncated = base_candidates.empty
+        if not base_candidates.empty:
+            anchor_date = base_candidates.iloc[-1]["date"]
+            nav = nav.loc[nav["date"] >= anchor_date]
+        else:
+            nav = nav.loc[nav["date"] >= target_date]
+
+    if not benchmark.empty and not nav.empty:
+        benchmark = benchmark.loc[benchmark["date"] >= nav["date"].iloc[0]]
+
+    source_capped = bool(getattr(nav_source, "capped", False))
+    source_lookback = getattr(nav_source, "lookback_days", None)
+    effective_lookback = min(lookback, int(source_lookback)) if source_lookback else lookback
+    if nav_source.fallback_status == "fixture":
+        history_capped = bool(days <= 0 and source_capped)
+    else:
+        history_capped = bool(days <= 0 and (source_capped or available_days + 10 >= effective_lookback))
+
     return public_value({
         "code": code,
         "fund_name": row["基金名称"],
-        "nav": nav[["date", "nav"]].to_dict(orient="records"),
-        "benchmark": benchmark[["date", "nav"]].to_dict(orient="records") if not benchmark.empty else [],
+        "nav": _series_records(nav),
+        "benchmark": _series_records(benchmark),
         "nav_provenance": nav_source.as_dict(),
         "benchmark_provenance": benchmark_source,
         "benchmark_available": not benchmark.empty and bool(benchmark_source.get("available", True)),
@@ -162,11 +199,11 @@ def fund_history(code: str, days: int = 365) -> dict:
         "available_days": available_days,
         "coverage_start": available_start.strftime("%Y-%m-%d"),
         "coverage_end": available_end.strftime("%Y-%m-%d"),
-        "truncated": bool(requested_days and available_days + 10 < requested_days),
-        # 「全部」页的另一种不确定性：数据正好顶满 10 年回看上限，更早的记录可能没取到。
+        "truncated": truncated,
+        # 「全部」页的另一种不确定性：数据正好顶满回看上限（如 10 年或 5 年冻结窗口），更早记录可能没取到。
         # 这与「基金成立时间短」是两件事，必须分开表达，不能混成一个 truncated。
-        "history_capped": bool(days <= 0 and available_days + 10 >= lookback),
-        "lookback_days": lookback,
+        "history_capped": history_capped,
+        "lookback_days": effective_lookback if (days <= 0 and source_capped) else lookback,
         # 指标可用性由后端裁决：前端不再自行比对来源字符串，避免两端口径漂移。
         "synthetic": nav_source.source == "模拟数据",
         "metrics_available": nav_source.source != "模拟数据" and row.get("指标可用") is not False,

@@ -1,5 +1,18 @@
 # 变更记录
 
+## v0.6.2（2026-12-06 发布）· 审计收口：时区对齐、持仓口径、AI 校验加固与依赖锁定
+
+**纯正确性与工程收口版本，不扩业务范围。**
+
+- **冻结样本时区与元数据修正**：修复 `scripts/freeze_nav_fixtures.py` 用 `UTC` 解析东八区零点时间戳导致的 `-1` 天日期偏移及 GBK 名称乱码，对齐 `FUNDS` 默认名称表；重算 `fixtures/nav/*.json` 全部 10 只基金的 `Asia/Shanghai` 交易日与 `rows_sha256`（快照日期 `2026-11-17` 至 `2026-11-18`，与基准日历一致），补充 `capped` / `window_years` 元数据，并限制 `load_nav_fixture` 仅接受 `^\d{6}$` 代码。
+- **自定义持仓与快照说明修复**：`fund_service.update_portfolio()` 保存自定义持仓时将 `auto_update_holdings` 设为 `False`（`reset_portfolio()` 恢复 `True`），不再用 `2026-05-28` 快照净值缩放用户录入金额；修复 `update_holding_by_nav` 中 `holding_update_note` 日期为空字符串的问题。
+- **接口输入校验与报告防穿透**：`Holding` / `PortfolioUpdate` 增加 `allow_inf_nan=False`、有限数值上下界、`^\d{1,6}$` 代码校验与重复代码拦截；`analysis_summary` 经 `public_value()` 出口过滤非有限值；`build_markdown_report` 全面改用 `fmt_num` / `fmt_pct` / `fmt_score` 输出「不可用」，杜绝 `"nan"` 泄漏；`build_html_report` 对所有动态字段做 `html_escape` 并修正「不可用 / 10」显示。
+- **线程安全缓存、东方财富解析与健康日志隔离**：用纯 Python 线程安全 TTL/LRU 缓存替换 `@st.cache_data`（键含 `offline_demo_enabled()` 与 `fixture_root()`），`analyze_fund` 复用缓存净值，消除非 Streamlit 路径下的运行时告警；东方财富 `F10DataApi.aspx` 正则兼容单双引号与空白，确定性解析错误不再 `sleep(2)` 重试；`calc_sharpe` 增加 `std < 1e-12` 护栏；`tests/conftest.py` 自动隔离 `FUND_HEALTH_LOG`，`fund_data.py` 不再把「模拟数据」记为失败数据源。
+- **区间收益、走势对齐与 AI 边界加固**：`fund_service.fund_history` 净值与基准日期统一格式化为 `YYYY-MM-DD`，区间起点对齐 `<= target_date`；前端在 `period > 0 && history.truncated` 时区间收益返回「不可用」，`normalizedHistorySeries` 锚定基金与基准首个共同交易日；AI 校验新增 `NaN` 指标防造数、`all(...)` 全量数值核对、口语涨跌正负号与无符号回撤校验、分句标点切分否定、双段落完整性要求、密钥/路径脱敏及前端切基防串台。
+- **前端交互、依赖锁定与文档收口**：`api.ts` 将 FastAPI 422 数组 `detail` 格式化为可读中文；持仓编辑器新增按行「删除」按钮；修复 `.fund-alert` 按钮压缩样式，并为 `EChartsCore` 增加 `replaceMerge: ['series']`；`fund_web.py` 动态放行 `FUND_WEB_PORT` 同源端口；重新导出含 `fastapi` 的 `requirements.txt`，更新 `.github/dependabot.yml`（`uv`）、`.devcontainer/devcontainer.json`（Python 3.12 + Node 24 + 端口 `8766`）及复现/证据/贡献文档与 issue 模板。
+- **测试**：后端 75 项、前端 12 项通过；断网冻结样本验收通过（HTTP 调用 0 次）。
+- 发布说明：[v0.6.2 发布说明](docs/releases/RELEASE_NOTES_v0.6.2.md)
+
 ## v0.6.1（2026-11-22 发布）· 默认离线与 AI 边界收口
 
 **两处修复，不加功能。** 解决「界面说的」和「实际做的」对不上的问题。
@@ -10,10 +23,6 @@
 - **净值走势图**：基金净值与比较基准按日期对齐，并各自以区间起点归一化为 100，避免基准点位把基金净值压成贴零直线；新增 `frontend/src/history.test.ts`。
 - **证据刷新**：更新组合截图与 `main` 分析截图；新增 `docs/REPRODUCTION.md` 与外部复现 issue 模板；README 首屏改为「30 秒自验」。
 - **测试**：后端 61 项、前端 9 项通过。
-
-## 未发布
-
-- 暂无。
 
 ## v0.6.0（2026-11-18 发布）· 冻结样本与跨领域证据
 

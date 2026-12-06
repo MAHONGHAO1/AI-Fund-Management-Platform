@@ -27,6 +27,8 @@ class DataProvenance:
     fallback_status: str = "none"
     failure_reason: str = ""
     available: bool = True
+    capped: bool = False
+    lookback_days: int | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -82,7 +84,6 @@ def load_nav_series(
             record_attempt(source, code, False, str(exc))
     reason = "；".join(errors)
     mock = normalize_nav_history(mock_factory(code), "模拟数据")
-    record_attempt("模拟数据", code, False, reason)
     return mock, DataProvenance(requested, "模拟数据", _data_date(mock),
                                 "synthetic", reason, True)
 

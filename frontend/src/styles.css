@@ -80,7 +80,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .text-action { margin-left: auto; padding: 7px 9px; border: 0; background: transparent; color: var(--color-accent); cursor: pointer; font-size: 11px; font-weight: 650; }
 .text-action:hover { text-decoration: underline; }
 .fund-alert { min-height: 40px; display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 0 0 16px; border-radius: var(--radius-control); font-size: 11px; }
-.fund-alert button { margin-left: auto; width: 26px; height: 26px; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; font-size: 19px; }
+.fund-alert-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.fund-alert-action { flex: 0 0 auto; min-height: 28px; padding: 0 10px; border: 1px solid currentColor; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.fund-alert-action:disabled { opacity: .55; cursor: not-allowed; }
+.fund-alert-close { flex: 0 0 auto; width: 26px; height: 26px; display: inline-grid; place-items: center; border: 0; border-radius: 4px; background: transparent; color: inherit; cursor: pointer; font-size: 19px; line-height: 1; }
 .danger-alert { color: var(--color-danger); background: var(--color-danger-bg); border: 1px solid var(--color-danger); }
 .success-alert { color: var(--color-success); background: var(--color-success-bg); border: 1px solid var(--color-success); }
 .fund-stack { display: grid; gap: 17px; }

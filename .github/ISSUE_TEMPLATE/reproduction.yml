@@ -46,7 +46,7 @@ body:
     id: output
     attributes:
       label: 输出或报错
-      description: 通过时贴关键输出（如 57 passed、HTTP 0 次）；失败时贴完整 traceback
+      description: 通过时贴关键输出（如 75 passed、HTTP 0 次）；失败时贴完整 traceback
     validations:
       required: true
   - type: input

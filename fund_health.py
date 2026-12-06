@@ -66,7 +66,10 @@ def summarize(entries: list[dict] | None = None) -> list[dict]:
     rows = load_entries() if entries is None else entries
     grouped: dict[str, list[dict]] = {}
     for entry in rows:
-        grouped.setdefault(str(entry.get("source")), []).append(entry)
+        source_name = str(entry.get("source"))
+        if source_name == "模拟数据":
+            continue
+        grouped.setdefault(source_name, []).append(entry)
 
     result = []
     for source, items in sorted(grouped.items()):

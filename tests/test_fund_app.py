@@ -69,7 +69,7 @@ def test_missing_ai_key_uses_local_advice(monkeypatch):
 
 
 def test_data_source_failures_fall_back_to_mock(monkeypatch):
-    def fail(code):
+    def fail(*args, **kwargs):
         raise RuntimeError("offline")
     monkeypatch.setattr(fund, "fetch_nav_with_eastmoney", fail)
     monkeypatch.setattr(fund, "fetch_nav_with_akshare", fail)
@@ -172,6 +172,62 @@ def test_eastmoney_adapter_maps_response_fields_and_reports_http_failure(monkeyp
     monkeypatch.setattr(fund.requests, "Session", FailedSession)
     with pytest.raises(ValueError, match="东方财富请求失败"):
         fund.fetch_nav_with_eastmoney("000001")
+
+
+def test_eastmoney_adapter_supports_single_quotes_and_skips_sleep_on_parse_error(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(fund.time, "sleep", lambda seconds: sleeps.append(seconds))
+    raw = pd.DataFrame({"净值日期": ["2025-01-02"], "单位净值": ["1.36"], "累计净值": ["1.6"]})
+
+    class SingleQuoteResponse:
+        text = "var apidata={ content : '<table></table>' , records : 1 , pages : 1 };"
+
+        def raise_for_status(self):
+            return None
+
+    class BadHtmlResponse:
+        text = "var apidata={ records: 0, pages: 0 };"
+
+        def raise_for_status(self):
+            return None
+
+    class Session:
+        response_cls = SingleQuoteResponse
+
+        def __init__(self):
+            self.headers = {}
+
+        def get(self, *args, **kwargs):
+            return self.response_cls()
+
+    monkeypatch.setattr(fund.requests, "Session", Session)
+    monkeypatch.setattr(fund.pd, "read_html", lambda *args, **kwargs: [raw])
+    parsed = fund.fetch_nav_with_eastmoney("000001")
+    assert parsed["nav"].tolist() == [1.36]
+    assert sleeps == []
+
+    Session.response_cls = BadHtmlResponse
+    with pytest.raises(ValueError, match="没有净值表格"):
+        fund.fetch_nav_with_eastmoney("000001")
+    assert sleeps == [], "确定性解析错误不应 sleep 重试"
+
+
+def test_update_holding_by_nav_formats_snapshot_nav_date_and_sharpe_guards_tiny_std():
+    history = pd.DataFrame({
+        "date": pd.date_range("2026-05-20", periods=40, freq="D"),
+        "nav": [1.2] * 40,
+    })
+    updated = fund.update_holding_by_nav(
+        {"amount": 1000.0, "hold_ret": 5.0, "cum_profit": 50.0},
+        history,
+        snapshot_date="2026-05-28",
+        auto_update=True,
+    )
+    assert updated["snapshot_nav_date"] == "2026-05-28"
+    assert "按 2026-05-28 净值" in updated["holding_update_note"]
+    assert "按  净值" not in updated["holding_update_note"]
+    assert np.isnan(fund.calc_sharpe(history))
+    assert np.isnan(fund.calc_sharpe_until(history, history["date"].iloc[-1], 35))
 
 
 def test_simulated_nav_never_requests_benchmark_and_comparison_is_unavailable(monkeypatch):

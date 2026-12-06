@@ -88,7 +88,20 @@ def test_service_analysis_and_history_are_fixture_backed(monkeypatch):
     assert history["benchmark_available"] is True
     assert history["nav_provenance"]["source"] == "本地冻结样本"
     assert history["nav_provenance"]["fallback_status"] == "fixture"
-    assert history["nav_provenance"]["data_date"] == "2026-11-17"
+    assert history["nav_provenance"]["data_date"] == "2026-11-18"
     assert len(history["nav"]) > 200
     assert history["truncated"] is False
+    assert all("T" not in point["date"] for point in history["nav"])
+    assert all("T" not in point["date"] for point in history["benchmark"])
+
+    row_006887 = next(item for item in rows if item["代码"] == "006887")
+    history_ret = (history["nav"][-1]["nav"] / history["nav"][0]["nav"] - 1) * 100
+    assert history_ret == pytest.approx(row_006887["近1年收益率"])
+
+    capped_all = fund_service.fund_history("006887", days=0)
+    assert capped_all["history_capped"] is True
+    assert capped_all["lookback_days"] == 1825
+
+    uncapped_all = fund_service.fund_history("012920", days=0)
+    assert uncapped_all["history_capped"] is False
 

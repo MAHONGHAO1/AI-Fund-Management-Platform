@@ -22,17 +22,18 @@ import requests
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_ROOT = ROOT / "fixtures"
+CHINA_TZ = timezone(timedelta(hours=8))
 FUNDS = {
-    "006887": "东方红睿泽三年定开混合",
-    "012920": "易方达全球成长精选混合(QDII)",
-    "023895": "国泰君安中证港股通高股息投资指数",
-    "008585": "华夏安阳6个月持有期混合",
-    "270042": "广发纳斯达克100ETF联接",
-    "010990": "南方中证新能源ETF联接",
-    "014881": "天弘中证红利低波动100ETF联接",
-    "009478": "中银全球策略(QDII-FOF)",
-    "002611": "诺安进取回报混合",
-    "024642": "华夏中证港股通内地金融ETF发起式联接",
+    "006887": "诺德新生活混合A",
+    "012920": "易方达全球成长精选混合(QDII)A",
+    "023895": "天弘上证科创板综合指数增强A",
+    "008585": "华夏人工智能ETF联接A",
+    "270042": "广发纳斯达克100ETF联接(QDII)A",
+    "010990": "南方有色金属ETF联接E",
+    "014881": "天弘中证机器人ETF联接C",
+    "009478": "中银上海金ETF联接C",
+    "002611": "博时黄金ETF联接C",
+    "024642": "华夏中证银行ETF联接D",
 }
 BENCHMARKS = {
     "沪深300": ("hs300", "1.000300"),
@@ -58,27 +59,32 @@ def write_json(path: Path, value: dict) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 
 
-def parse_fund_js(text: str, code: str, years: int) -> tuple[str, list[dict], str]:
+def parse_fund_js(
+    text: str, code: str, years: int, *, reference_now: datetime | None = None
+) -> tuple[str, list[dict], bool]:
     name_match = re.search(r'var fS_name = "(.*?)";', text)
     trend_match = re.search(r"var Data_netWorthTrend = (\[.*?\]);", text)
     acc_match = re.search(r"var Data_ACWorthTrend = (\[\[.*?\]\]);", text)
     if not trend_match:
         raise ValueError(f"{code}: Data_netWorthTrend not found")
-    name = name_match.group(1) if name_match else FUNDS.get(code, code)
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=365 * years)).date().isoformat()
+    name = name_match.group(1).strip() if name_match and name_match.group(1).strip() else FUNDS.get(code, code)
+    anchor = reference_now.astimezone(CHINA_TZ) if reference_now is not None else datetime.now(CHINA_TZ)
+    cutoff = (anchor - timedelta(days=365 * years)).date().isoformat()
     acc = {}
     if acc_match:
         for item in json.loads(acc_match.group(1)):
             if isinstance(item, list) and len(item) >= 2:
-                date = datetime.fromtimestamp(int(item[0]) / 1000, tz=timezone.utc).date().isoformat()
+                date = datetime.fromtimestamp(int(item[0]) / 1000, tz=CHINA_TZ).date().isoformat()
                 acc[date] = float(item[1])
     rows = []
+    capped = False
     for item in json.loads(trend_match.group(1)):
-        date = datetime.fromtimestamp(int(item["x"]) / 1000, tz=timezone.utc).date().isoformat()
-        if date < cutoff:
-            continue
+        date = datetime.fromtimestamp(int(item["x"]) / 1000, tz=CHINA_TZ).date().isoformat()
         nav = float(item["y"])
         if nav <= 0:
+            continue
+        if date < cutoff:
+            capped = True
             continue
         row = {"date": date, "nav": nav}
         if date in acc:
@@ -87,21 +93,23 @@ def parse_fund_js(text: str, code: str, years: int) -> tuple[str, list[dict], st
     rows.sort(key=lambda item: item["date"])
     if not rows:
         raise ValueError(f"{code}: no rows after filtering")
-    return name, rows, text
+    return name, rows, capped
 
 
 def freeze_fund(code: str, years: int) -> dict:
     url = f"https://fund.eastmoney.com/pingzhongdata/{code}.js"
     response = requests.get(url, timeout=30, headers=HEADERS)
     response.raise_for_status()
-    text = response.content.decode("gbk", errors="replace")
-    name, rows, _ = parse_fund_js(text, code, years)
+    text = response.content.decode("utf-8", errors="replace")
+    name, rows, capped = parse_fund_js(text, code, years)
     fixture = {
         "schema_version": 1,
         "kind": "fund_nav",
         "code": code,
         "name": name,
         "as_of": rows[-1]["date"],
+        "window_years": years,
+        "capped": capped,
         "row_count": len(rows),
         "rows_sha256": rows_hash(rows),
         "source": {
@@ -116,11 +124,11 @@ def freeze_fund(code: str, years: int) -> dict:
     path = FIXTURE_ROOT / "nav" / f"{code}.json"
     write_json(path, fixture)
     return {"kind": "fund_nav", "code": code, "name": name, "rows": len(rows),
-            "as_of": fixture["as_of"], "path": str(path)}
+            "as_of": fixture["as_of"], "capped": capped, "path": str(path)}
 
 
 def freeze_benchmark(key: str, secid: str, years: int) -> dict:
-    end = datetime.now()
+    end = datetime.now(CHINA_TZ)
     start = end - timedelta(days=365 * years)
     url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     params = {
@@ -144,11 +152,15 @@ def freeze_benchmark(key: str, secid: str, years: int) -> dict:
     rows.sort(key=lambda item: item["date"])
     if not rows:
         raise ValueError(f"{key}: benchmark rows empty")
+    first_date = datetime.strptime(rows[0]["date"], "%Y-%m-%d").date()
+    capped = (first_date - start.date()).days <= 10
     fixture = {
         "schema_version": 1,
         "kind": "benchmark_nav",
         "key": key,
         "as_of": rows[-1]["date"],
+        "window_years": years,
+        "capped": capped,
         "row_count": len(rows),
         "rows_sha256": rows_hash(rows),
         "source": {
@@ -164,7 +176,7 @@ def freeze_benchmark(key: str, secid: str, years: int) -> dict:
     path = FIXTURE_ROOT / "benchmarks" / f"{slug}.json"
     write_json(path, fixture)
     return {"kind": "benchmark_nav", "key": key, "rows": len(rows),
-            "as_of": fixture["as_of"], "path": str(path)}
+            "as_of": fixture["as_of"], "capped": capped, "path": str(path)}
 
 
 def main() -> int:

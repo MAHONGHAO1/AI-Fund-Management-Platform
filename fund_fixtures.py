@@ -9,12 +9,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_FIXTURE_ROOT = ROOT / "fixtures"
+_FUND_CODE_RE = re.compile(r"^\d{6}$")
 BENCHMARK_SLUGS = {
     "沪深300": "hs300",
     "科创50": "star50",
@@ -61,11 +63,17 @@ def _read(path: Path, kind: str) -> dict:
 
 def load_nav_fixture(code: str) -> tuple[pd.DataFrame, dict] | None:
     """Return a verified fund fixture, or None when this code was not frozen."""
-    path = fixture_root() / "nav" / f"{code}.json"
+    text = str(code or "").strip()
+    if not _FUND_CODE_RE.fullmatch(text):
+        raise FixtureError(f"非法基金代码：{text!r}（仅允许 6 位数字）")
+    nav_dir = (fixture_root() / "nav").resolve()
+    path = (nav_dir / f"{text}.json").resolve()
+    if path.parent != nav_dir:
+        raise FixtureError(f"非法基金代码路径：{text!r}")
     if not path.is_file():
         return None
     value = _read(path, "fund_nav")
-    if value["metadata"].get("code") != code:
+    if value["metadata"].get("code") != text:
         raise FixtureError(f"{path.name}: 基金代码与文件名不一致")
     return value["frame"], value["metadata"]
 

@@ -50,7 +50,7 @@
 
 下面这些是代码里已经处理、能稳定复现的失效方式，不是设想：
 
-**AkShare 未安装。** 直接跳过并提示，不报错中断，接着试东方财富。装了但导入失败也一样跳过。
+**AkShare 未安装。** 东方财富失败后轮到 AkShare 时，若未安装或导入失败则直接跳过并提示，退回模拟数据兜底，原因记入 `failure_reason`。
 
 **AkShare 返回空数据，或字段不符合预期。** 例如列名里找不到「日期」或「单位净值」。按失败处理，继续走兜底，原因记在 `failure_reason` 里。
 
@@ -62,9 +62,9 @@
 
 ## 冻结样本
 
-`fixtures/nav/` 与 `fixtures/benchmarks/` 是公开净值页面在 2026-11-18 的**带日期快照**，不是实时行情，也不是模型生成的数字。生成脚本 `scripts/freeze_nav_fixtures.py` 只在联网冻结时需要网络；运行时不使用它。
+`fixtures/nav/` 与 `fixtures/benchmarks/` 是公开净值页面在 2026-11-18（`Asia/Shanghai` 交易日口径）的**带日期快照**，不是实时行情，也不是模型生成的数字。生成脚本 `scripts/freeze_nav_fixtures.py` 只在联网冻结时需要网络；运行时不使用它。
 
-每个样本带 `schema_version`、`code`（或基准名）、`as_of`、`row_count`、`rows_sha256` 和来源信息（`provider`、`url`、`fetched_at_utc`、原始响应 `response_sha256`）。`fund_fixtures.py` 读取时重新计算规范行哈希，和记录不一致就拒绝加载。样本缺失时返回 `None`，由调用方退回合成净值或标记不可用；缺失不会被当成正常来源。
+每个样本带 `schema_version`、`code`（或基准名）、`as_of`、`window_years`、`capped`、`row_count`、`rows_sha256` 和来源信息（`provider`、`url`、`fetched_at_utc`、原始响应 `response_sha256`）。`capped` 标明该快照是否受 5 年冻结窗口截断，避免「全部」区间把成立早于 2021 年的基金误写成 2021 年起算。`fund_fixtures.py` 读取时校验 6 位数字代码并重新计算规范行哈希，和记录不一致就拒绝加载。样本缺失时返回 `None`，由调用方退回合成净值或标记不可用；缺失不会被当成正常来源。
 
 `uv run --locked python scripts/verify_offline_fixtures.py` 在进程内封死 HTTP（任何请求立即失败），跑完 10 只基金的分析、基准比较、历史接口和报告文本检查，输出 `work/offline-fixture-verification.json`。
 
@@ -76,7 +76,7 @@
 
 原先这里写着一个缺口：`provenance` 只说清「这一次」取数的结果，回答不了「AkShare 这周挂了几次」。现在补上了。
 
-`fund_health.py` 把每次取数尝试追加记成一行 JSON（时间、来源、基金代码、成功与否、失败原因），默认落在 `work/fund_health.jsonl`，可用环境变量 `FUND_HEALTH_LOG` 换位置。记录接在 `fund_data.py` 的取数主路径上，那里是唯一漏斗，不会漏。
+`fund_health.py` 把每次真实数据源（东方财富、AkShare 与各基准指数）的取数尝试追加记成一行 JSON（时间、来源、基金代码、成功与否、失败原因），默认落在 `work/fund_health.jsonl`，可用环境变量 `FUND_HEALTH_LOG` 换位置（自动化测试通过 `tests/conftest.py` 隔离到临时目录，不污染工作目录记录）。`模拟数据` 属于兜底状态而非真实数据源，不计入来源健康统计。
 
 `/api/data-sources` 按来源汇总：尝试次数、成功 / 失败、最近一次成功与失败、连续失败数。`summarize()` 里连续失败达到 2 次标为 `degraded`，之后任意一次成功会清零。界面「数据与说明」页把这张表摊开；没有记录时显示空状态，**不把空表当成「全部正常」**。
 

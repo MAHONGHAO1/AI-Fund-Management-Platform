@@ -20,7 +20,7 @@ uv run --locked python scripts/verify_offline_fixtures.py --output work/offline-
 
 期望结果：
 
-- `pytest` 输出 `61 passed`；
+- `pytest` 输出 `75 passed`；
 - 断网验收输出 `"passed": true`、`"funds": 10`，HTTP 调用 0 次；
 - 10 只基金都标记为「本地冻结样本」，指标与基准可用；报告同时披露冻结快照和虚构合成持仓。
 
@@ -31,11 +31,11 @@ uv run --locked python scripts/verify_offline_fixtures.py --output work/offline-
 ```bash
 cd frontend
 npm ci
-npm test -- --run
+npm test
 npm run build
 ```
 
-期望结果：`9 passed`，生产构建成功。想跑浏览器流程：
+期望结果：`12 passed`，生产构建成功。想跑浏览器流程：
 
 ```bash
 npx playwright install chromium
@@ -61,7 +61,7 @@ FUND_OFFLINE_DEMO=1 uv run --locked python -m fund_web
 
 打开 [http://127.0.0.1:8766/](http://127.0.0.1:8766/)，应看到：
 
-- 顶部「离线演示 · 虚构合成组合」；
+- 顶部「离线冻结样本 · 虚构合成组合」；
 - 侧栏「本地冻结样本 10」和数据日期；
 - 表格来源列显示「本地冻结样本」，回退状态写明「本地冻结样本（非实时）」；
 - 某只基金的绩效页显示归一化净值走势（起点=100），基金与基准都可见。

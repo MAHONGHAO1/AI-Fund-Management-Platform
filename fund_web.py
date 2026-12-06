@@ -10,7 +10,7 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 
@@ -19,40 +19,97 @@ import fund_service
 
 ROOT = Path(__file__).resolve().parent
 FRONTEND_DIST = ROOT / "frontend" / "dist"
-ALLOWED_ORIGINS = {
-    "http://localhost:5173", "http://127.0.0.1:5173",
-    "http://localhost:4173", "http://127.0.0.1:4173",
-    "http://localhost:8766", "http://127.0.0.1:8766",
-}
+
+
+def _allowed_origins() -> set[str]:
+    origins = {
+        "http://localhost:5173", "http://127.0.0.1:5173",
+        "http://localhost:4173", "http://127.0.0.1:4173",
+        "http://localhost:8766", "http://127.0.0.1:8766",
+    }
+    port = os.getenv("FUND_WEB_PORT", "8766").strip()
+    if port.isdigit() and 1 <= int(port) <= 65535:
+        origins.add(f"http://localhost:{port}")
+        origins.add(f"http://127.0.0.1:{port}")
+    return origins
+
+
+ALLOWED_ORIGINS = _allowed_origins()
 
 
 class Holding(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     code: str = Field(min_length=1, max_length=16)
     name: str = Field(min_length=1, max_length=100)
-    amount: float = Field(ge=0)
-    hold_ret: float = Field(default=0)
-    cum_profit: float = Field(default=0)
+    amount: float = Field(ge=0, le=1e12)
+    hold_ret: float = Field(default=0, ge=-100, le=1e6)
+    cum_profit: float = Field(default=0, ge=-1e12, le=1e12)
+
+    @field_validator("code")
+    @classmethod
+    def validate_code(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not re.fullmatch(r"\d{1,6}", cleaned):
+            raise ValueError("基金代码须为 1 至 6 位数字")
+        return cleaned.zfill(6)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("基金名称不能为空")
+        return cleaned
 
 
 class PortfolioUpdate(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     holdings: list[Holding] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def reject_duplicate_codes(self) -> "PortfolioUpdate":
+        seen: set[str] = set()
+        duplicates: list[str] = []
+        for item in self.holdings:
+            if item.code in seen and item.code not in duplicates:
+                duplicates.append(item.code)
+            seen.add(item.code)
+        if duplicates:
+            raise ValueError(f"存在重复的基金代码：{'、'.join(duplicates)}")
+        return self
 
 
 class AdviceRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     api_key: str = Field(default="", max_length=500)
     provider: Literal["glm", "dashscope"] = "glm"
 
 
 _PATH_PATTERNS = (
-    re.compile(r"[A-Za-z]:\\[^\s'\"、，。）)]+"),
-    re.compile(r"/(?:Users|home|opt|data|var|private)/[^\s'\"、，。）)]+"),
-    re.compile(r"\\\\[^\s'\"、，。）]+"),
+    re.compile(r"[A-Za-z]:[\\/][^\s'\"、，。）)]+"),
+    re.compile(
+        r"/(?:Users|home|opt|data|var|private|tmp|etc|root|srv|mnt|proc|usr|app|workspaces?)/[^\s'\"、，。）)]+"
+    ),
+    re.compile(r"\\\\[^\s'\"、，。）)]+"),
+)
+_SECRET_PATTERNS = (
+    re.compile(r"(?i)bearer\s+[^\s'\"、，。）)]+"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"),
+    re.compile(r"(?i)(?:api[_-]?key|token|secret)\s*[:=]\s*[^\s'\"、，。）)]+"),
 )
 
 
-def _safe_error(exc: Exception, label: str) -> str:
-    """错误信息对外只保留类型与原因，本机绝对路径一律替换掉。"""
+def _safe_error(exc: Exception, label: str, *, secret: str = "") -> str:
+    """错误信息对外只保留类型与原因，本机绝对路径与密钥一律脱敏。"""
     text = f"{type(exc).__name__}: {exc}"
+    clean_secret = secret.strip()
+    if len(clean_secret) >= 4:
+        text = text.replace(clean_secret, "<已脱敏密钥>")
+    for pattern in _SECRET_PATTERNS:
+        text = pattern.sub("<已脱敏密钥>", text)
     for pattern in _PATH_PATTERNS:
         text = pattern.sub("<本机路径>", text)
     if len(text) > 240:
@@ -61,26 +118,27 @@ def _safe_error(exc: Exception, label: str) -> str:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="Fund Lens local workbench", version="0.6.1", docs_url=None, redoc_url=None)
+    allowed_origins = _allowed_origins()
+    app = FastAPI(title="Fund Lens local workbench", version="0.6.2", docs_url=None, redoc_url=None)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
     @app.middleware("http")
     async def reject_nonlocal_origins(request, call_next):
         origin = request.headers.get("origin")
-        if origin and origin not in ALLOWED_ORIGINS:
+        if origin and origin not in allowed_origins:
             return JSONResponse({"detail": "仅允许本机工作台来源访问"}, status_code=403)
         return await call_next(request)
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=sorted(ALLOWED_ORIGINS),
+        allow_origins=sorted(allowed_origins),
         allow_methods=["GET", "POST", "PUT"],
         allow_headers=["Content-Type"],
     )
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "app": "基金观察 · Fund Lens", "version": "0.6.1", "scope": "loopback"}
+        return {"status": "ok", "app": "基金观察 · Fund Lens", "version": "0.6.2", "scope": "loopback"}
 
     @app.get("/api/data-sources")
     def data_sources():
@@ -113,11 +171,11 @@ def create_app() -> FastAPI:
     def analysis():
         try:
             rows = fund_service.analysis_rows()
-            return {
+            return fund_service.public_value({
                 "rows": rows,
                 "summary": fund_service.analysis_summary(rows),
                 "offline_demo": fund_service.offline_demo(),
-            }
+            })
         except Exception as exc:
             raise HTTPException(status_code=503, detail=_safe_error(exc, "数据分析暂不可用")) from exc
 
@@ -153,7 +211,9 @@ def create_app() -> FastAPI:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=503, detail=_safe_error(exc, "建议生成暂不可用")) from exc
+            raise HTTPException(
+                status_code=503, detail=_safe_error(exc, "建议生成暂不可用", secret=request.api_key)
+            ) from exc
 
     @app.get("/api/export/markdown")
     def export_markdown():

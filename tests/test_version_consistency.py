@@ -24,6 +24,7 @@ def collect_versions() -> dict[str, str]:
     pyproject = _read("pyproject.toml")
     web = _read("fund_web.py")
     frontend = json.loads(_read("frontend/package.json"))
+    frontend_lock = json.loads(_read("frontend/package-lock.json"))
     app = _read("frontend/src/App.tsx")
     evidence = _read("docs/EVIDENCE.md")
 
@@ -41,7 +42,14 @@ def collect_versions() -> dict[str, str]:
         "fund_web.py FastAPI": _search(
             r'FastAPI\([^)]*version="(\d+\.\d+\.\d+)"', web, "fund_web.py FastAPI"
         ),
+        "fund_web.py /api/health": _search(
+            r'"app":\s*"基金观察 · Fund Lens",\s*"version":\s*"(\d+\.\d+\.\d+)"',
+            web,
+            "fund_web.py /api/health",
+        ),
         "frontend/package.json": frontend["version"],
+        "frontend/package-lock.json": frontend_lock["version"],
+        "frontend/package-lock.json root package": frontend_lock["packages"][""]["version"],
         "frontend/src/App.tsx": _search(r"v(\d+\.\d+\.\d+) · React 工作台", app, "App.tsx"),
         "docs/EVIDENCE.md": _search(r"^# 证据总表 · v(\d+\.\d+\.\d+)", evidence, "docs/EVIDENCE.md"),
     }

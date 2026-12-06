@@ -8,8 +8,11 @@ plus ``frontend/``.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
+import functools
 import importlib.util
+import inspect
 from io import StringIO
 import json
 import math
@@ -18,6 +21,7 @@ import random
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from html import escape as html_escape
@@ -60,8 +64,79 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 from fund_data import DataProvenance, load_benchmark_series, load_nav_series, normalize_nav_history
-from fund_fixtures import FixtureError, load_benchmark_fixture, load_nav_fixture
+from fund_fixtures import FixtureError, fixture_root, load_benchmark_fixture, load_nav_fixture
 from openai import OpenAI
+
+
+def _has_streamlit_ctx() -> bool:
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+        return get_script_run_ctx() is not None
+    except Exception:
+        return False
+
+
+_CACHE_CLEARERS: list[Any] = []
+
+
+def clear_data_caches() -> None:
+    for clear_fn in _CACHE_CLEARERS:
+        clear_fn()
+    if _has_streamlit_ctx():
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+
+
+def _ttl_lru_cache(ttl: float, maxsize: int = 128):
+    """纯 Python 线程安全 TTL+LRU 缓存：脱离 Streamlit 运行时告警，并绑定离线开关与样本目录。"""
+
+    def decorator(func):
+        sig = inspect.signature(func)
+        store: OrderedDict[Any, tuple[float, Any]] = OrderedDict()
+        lock = threading.RLock()
+
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            key = (
+                tuple(bound.arguments.items()),
+                offline_demo_enabled(),
+                str(fixture_root().resolve()),
+            )
+            now_mono = time.monotonic()
+            with lock:
+                cached = store.get(key)
+                if cached is not None:
+                    expires_at, value = cached
+                    if now_mono < expires_at:
+                        store.move_to_end(key)
+                        return copy.deepcopy(value)
+                    store.pop(key, None)
+
+            result = func(*args, **kwargs)
+            with lock:
+                expired = [k for k, (exp, _) in store.items() if now_mono >= exp]
+                for k in expired:
+                    store.pop(k, None)
+                store[key] = (time.monotonic() + ttl, copy.deepcopy(result))
+                store.move_to_end(key)
+                while len(store) > maxsize:
+                    store.popitem(last=False)
+            return result
+
+        def clear() -> None:
+            with lock:
+                store.clear()
+
+        wrapper.clear = clear
+        _CACHE_CLEARERS.append(clear)
+        return wrapper
+
+    return decorator
 
 
 FUNDS = [
@@ -264,21 +339,23 @@ def to_float(value: Any) -> float:
 
 
 def fmt_pct(value: float | None) -> str:
-    if value is None or math.isnan(value):
-        return "N/A"
-    return f"{value:.2f}%"
+    number = to_float(value)
+    if not math.isfinite(number):
+        return "不可用"
+    return f"{number:.2f}%"
 
 
 def fmt_num(value: float | None, digits: int = 2) -> str:
-    if value is None or math.isnan(value):
-        return "N/A"
-    return f"{value:.{digits}f}"
+    number = to_float(value)
+    if not math.isfinite(number):
+        return "不可用"
+    return f"{number:.{digits}f}"
 
 
 def fmt_score(value: Any, digits: int = 1) -> str:
-    """评分/维度分统一出口：NaN、None、非数值一律显示「不可用」，绝不把 nan 字面量印进报告。"""
+    """评分/维度分统一出口：NaN、None、非有限值一律显示「不可用」，绝不把 nan 字面量印进报告。"""
     number = to_float(value)
-    if math.isnan(number):
+    if not math.isfinite(number):
         return "不可用"
     return f"{number:.{digits}f}"
 
@@ -317,9 +394,9 @@ def show_notice_once(key: str, message: str, level: str = "warning") -> None:
         return
     UI_NOTICES.add(key)
     print(message, flush=True)
+    if level == "none" or not _has_streamlit_ctx():
+        return
     try:
-        if level == "none":
-            return
         if level == "error":
             st.error(message)
         elif level == "info":
@@ -388,22 +465,14 @@ def fetch_nav_with_eastmoney(code: str, lookback_days: int = 460) -> pd.DataFram
             "edate": end_date,
         }
         last_error = None
-        tables = []
         resp_text = ""
         for attempt in range(1, 4):
             try:
                 resp = session.get(url, params=params, timeout=8)
                 resp.raise_for_status()
                 resp_text = resp.text
-                content_match = re.search(r'content:"(.*?)",records:', resp_text, re.S)
-                if not content_match:
-                    raise ValueError("东方财富返回内容中没有净值表格")
-                table_html = content_match.group(1).replace('\\"', '"')
-                tables = pd.read_html(StringIO(table_html))
-                if not tables:
-                    raise ValueError("东方财富净值表格为空")
                 break
-            except Exception as exc:
+            except (requests.RequestException, OSError, RuntimeError) as exc:
                 last_error = exc
                 if attempt < 3:
                     time.sleep(2)
@@ -414,8 +483,16 @@ def fetch_nav_with_eastmoney(code: str, lookback_days: int = 460) -> pd.DataFram
                         "none",
                     )
                     raise ValueError(f"东方财富请求失败：{last_error}") from exc
+
+        content_match = re.search(r'content\s*:\s*(["\'])(.*?)\1\s*,\s*records\s*:', resp_text, re.S)
+        if not content_match:
+            raise ValueError("东方财富返回内容中没有净值表格")
+        table_html = content_match.group(2).replace('\\"', '"').replace("\\'", "'")
+        tables = pd.read_html(StringIO(table_html))
+        if not tables:
+            raise ValueError("东方财富净值表格为空")
         frames.append(tables[0])
-        pages_match = re.search(r"pages:(\d+)", resp_text)
+        pages_match = re.search(r"pages\s*:\s*(\d+)", resp_text)
         if pages_match:
             max_pages = min(int(pages_match.group(1)), page_cap)
         page += 1
@@ -477,9 +554,13 @@ def offline_demo_enabled() -> bool:
 
 
 def _fixture_provenance(requested: str, metadata: dict) -> DataProvenance:
+    window_years = metadata.get("window_years")
+    fixture_lookback = int(window_years) * 365 if isinstance(window_years, int) and window_years > 0 else None
     return DataProvenance(
         requested, "本地冻结样本", metadata.get("as_of"), "fixture",
         "FUND_OFFLINE_DEMO 已启用：使用冻结的公开数据快照，非实时行情。", True,
+        capped=bool(metadata.get("capped", False)),
+        lookback_days=fixture_lookback,
     )
 
 
@@ -506,11 +587,14 @@ def fetch_nav_history_with_provenance(code: str, lookback_days: int = 460) -> tu
     )
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@_ttl_lru_cache(ttl=1800)
 def load_nav_history_cached(
     code: str, lookback_days: int = 460, refresh_token: int = 0
 ) -> tuple[pd.DataFrame, DataProvenance]:
     """净值历史按 (代码, 回看窗口, 刷新令牌) 缓存 30 分钟；刷新令牌变化即重新取数。"""
+    _ = refresh_token
+    if lookback_days == 460:
+        return fetch_nav_history_with_provenance(code)
     return fetch_nav_history_with_provenance(code, lookback_days)
 
 
@@ -560,7 +644,7 @@ def fetch_benchmark_history(benchmark_key: str, lookback_days: int = 460) -> pd.
     return out
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
+@_ttl_lru_cache(ttl=86400)
 def load_benchmark_history(
     benchmark_key: str, refresh_token: int = 0, lookback_days: int = 460
 ) -> tuple[pd.DataFrame, DataProvenance]:
@@ -644,15 +728,17 @@ def update_holding_by_nav(
     current_hold_ret = (current_amount / cost_basis - 1) * 100 if cost_basis and not math.isnan(cost_basis) else hold_ret
     current_cum_profit = cum_profit + (current_amount - amount)
 
+    nav_date_str = nav_date.strftime("%Y-%m-%d") if nav_date is not None else ""
+    note_prefix = f"按 {nav_date_str} 净值" if nav_date_str else "按快照净值"
     result.update(
         {
             "amount": current_amount,
             "hold_ret": current_hold_ret,
             "cum_profit": current_cum_profit,
             "snapshot_nav": snapshot_nav,
-            "snapshot_nav_date": nav_date.strftime("%Y-%m-%d") if nav_date is not None else "",
+            "snapshot_nav_date": nav_date_str,
             "holding_auto_updated": True,
-            "holding_update_note": f"按 {result['snapshot_nav_date']} 净值 {snapshot_nav:.4f} 至最新净值 {latest_nav:.4f} 自动更新。",
+            "holding_update_note": f"{note_prefix} {snapshot_nav:.4f} 至最新净值 {latest_nav:.4f} 自动更新。",
         }
     )
     return result
@@ -794,9 +880,12 @@ def calc_drawdown_recovery_days_until(df: pd.DataFrame, end_date: Any, days: int
 def calc_sharpe_until(df: pd.DataFrame, end_date: Any, days: int = 365) -> float:
     recent = recent_history_until(df, end_date, days)
     returns = recent["nav"].pct_change().dropna() if not recent.empty else pd.Series(dtype="float64")
-    if len(returns) < 30 or returns.std() == 0:
+    if len(returns) < 30:
         return float("nan")
-    return float((returns.mean() / returns.std()) * np.sqrt(252))
+    std = float(returns.std())
+    if not math.isfinite(std) or std < 1e-12:
+        return float("nan")
+    return float((returns.mean() / std) * np.sqrt(252))
 
 
 def build_score_backtest_samples(nav_df: pd.DataFrame, benchmark_df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -846,9 +935,12 @@ def calc_sharpe(df: pd.DataFrame) -> float:
     one_year_ago = df.iloc[-1]["date"] - pd.Timedelta(days=365)
     recent = df[df["date"] >= one_year_ago].copy()
     returns = recent["nav"].pct_change().dropna()
-    if len(returns) < 30 or returns.std() == 0:
+    if len(returns) < 30:
         return float("nan")
-    return float((returns.mean() / returns.std()) * np.sqrt(252))
+    std = float(returns.std())
+    if not math.isfinite(std) or std < 1e-12:
+        return float("nan")
+    return float((returns.mean() / std) * np.sqrt(252))
 
 
 def clamp(value: float, low: float = 0.0, high: float = 10.0) -> float:
@@ -1075,29 +1167,68 @@ def ensure_ai_disclaimer(text: str) -> str:
     return f"{clean}\n\n{AI_DISCLAIMER}" if clean else AI_DISCLAIMER
 
 
+def _number_matches(token: str, actual: float, mode: str, tolerance: float) -> bool:
+    try:
+        raw = float(token)
+    except ValueError:
+        return False
+    if not math.isfinite(raw):
+        return False
+    if mode == "gain":
+        if token.startswith("-"):
+            return False
+        return raw >= 0 and abs(raw - actual) <= tolerance
+    if mode == "loss":
+        if token.startswith("+"):
+            return False
+        effective = raw if token.startswith("-") else -abs(raw)
+        return abs(effective - actual) <= tolerance
+    if mode == "drawdown":
+        if token.startswith("+"):
+            return actual >= -tolerance and raw <= tolerance
+        effective = raw if token.startswith("-") else -abs(raw)
+        return abs(effective - actual) <= tolerance
+    return abs(raw - actual) <= tolerance
+
+
 def advice_numbers_are_consistent(text: str, row: dict[str, Any], tolerance: float = 0.35) -> bool:
-    checks = [
-        (r"近\s*1\s*月\s*收益率?\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1月收益率"),
-        (r"近\s*3\s*月\s*收益率?\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近3月收益率"),
-        (r"近\s*1\s*年\s*收益率?\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率"),
-        (r"近\s*1\s*年\s*超额收益率?\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年超额收益率"),
-        (r"超额收益率?\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年超额收益率"),
-        (r"近\s*1\s*年\s*最大回撤\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年最大回撤"),
-        (r"最大回撤\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年最大回撤"),
-        (r"年化波动率?\s*[为是:]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年年化波动率"),
-        # 口语化表述：模型常写「近一年赚了 X%」「近一月跌了 X%」，不写字段全名。
-        (r"近\s*(?:1|一)\s*年[^。；\n]{0,10}?(?:赚|涨|跌|收益|亏损?)[^。；\n]{0,6}?([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率"),
-        (r"近\s*(?:1|一)\s*月[^。；\n]{0,10}?(?:赚|涨|跌|收益|亏损?)[^。；\n]{0,6}?([+-]?\d+(?:\.\d+)?)\s*%", "近1月收益率"),
-        (r"过去\s*(?:1|一)\s*年[^。；\n]{0,10}?(?:赚|涨|跌|收益|亏损?)[^。；\n]{0,6}?([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率"),
+    clause_body = r"[^，,。；;！？!?\n]"
+    checks: list[tuple[str, str, str, bool]] = [
+        (r"近\s*1\s*月\s*收益率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1月收益率", "signed", False),
+        (r"近\s*3\s*月\s*收益率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近3月收益率", "signed", False),
+        (r"近\s*1\s*年\s*收益率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率", "signed", False),
+        (r"(?:近\s*1\s*年\s*)?基准收益率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年基准收益率", "signed", False),
+        (r"近\s*1\s*年\s*超额收益率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年超额收益率", "signed", False),
+        (r"超额收益率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年超额收益率", "signed", False),
+        (r"近\s*1\s*年\s*最大回撤\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年最大回撤", "drawdown", False),
+        (r"最大回撤\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年最大回撤", "drawdown", False),
+        (r"年化波动率?\s*[为是:：]?\s*([+-]?\d+(?:\.\d+)?)\s*%", "近1年年化波动率", "signed", False),
+        # 口语化表述：分别核对上涨词（赚/涨）、下跌词（跌/亏）与中性「收益」，且不跨逗号分句。
+        (rf"(?:近|过去)\s*(?:1|一)\s*年{clause_body}{{0,10}}?(?:赚|涨){clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率", "gain", True),
+        (rf"(?:近|过去)\s*(?:1|一)\s*年{clause_body}{{0,10}}?(?:跌|亏损?){clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率", "loss", True),
+        (rf"(?:近|过去)\s*(?:1|一)\s*年{clause_body}{{0,10}}?收益{clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近1年收益率", "signed", True),
+        (rf"(?:近|过去)\s*(?:3|三)\s*个?月{clause_body}{{0,10}}?(?:赚|涨){clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近3月收益率", "gain", True),
+        (rf"(?:近|过去)\s*(?:3|三)\s*个?月{clause_body}{{0,10}}?(?:跌|亏损?){clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近3月收益率", "loss", True),
+        (rf"(?:近|过去)\s*(?:3|三)\s*个?月{clause_body}{{0,10}}?收益{clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近3月收益率", "signed", True),
+        (rf"(?:近|过去)\s*(?:1|一)\s*个?月{clause_body}{{0,10}}?(?:赚|涨){clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近1月收益率", "gain", True),
+        (rf"(?:近|过去)\s*(?:1|一)\s*个?月{clause_body}{{0,10}}?(?:跌|亏损?){clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近1月收益率", "loss", True),
+        (rf"(?:近|过去)\s*(?:1|一)\s*个?月{clause_body}{{0,10}}?收益{clause_body}{{0,6}}?([+-]?\d+(?:\.\d+)?)\s*%", "近1月收益率", "signed", True),
     ]
-    for pattern, field in checks:
-        matches = re.findall(pattern, text)
+    for pattern, field, mode, skip_bench_or_excess in checks:
+        matches: list[str] = []
+        for match_obj in re.finditer(pattern, text):
+            full_span = match_obj.group(0)
+            if skip_bench_or_excess and ("超额" in full_span or "基准" in full_span):
+                continue
+            matches.append(match_obj.group(1))
         if not matches:
             continue
         actual = to_float(row.get(field))
         if math.isnan(actual):
+            if matches:
+                return False
             continue
-        if not any(abs(float(match) - actual) <= tolerance for match in matches):
+        if not all(_number_matches(token, actual, mode, tolerance) for token in matches):
             return False
     return True
 
@@ -1109,14 +1240,15 @@ TRADE_INSTRUCTION_TERMS = (
     "杠杆", "融资", "融券", "梭哈",
 )
 TRADE_INSTRUCTION_PATTERNS = (
-    re.compile(r"(建议|应当|应该|可以|考虑)[^。；\n]{0,12}(持有|配置|投入|赎回|申购|入场|离场)"),
-    re.compile(r"(建议|应当|应该|可以)[^。；\n]{0,16}(仓位|持仓比例)[^。；\n]{0,8}\d+\s*%"),
+    re.compile(r"(建议|应当|应该|可以|考虑)[^，,。；;！？!?\n]{0,12}(持有|配置|投入|赎回|申购|入场|离场)"),
+    re.compile(r"(建议|应当|应该|可以)[^，,。；;！？!?\n]{0,16}(仓位|持仓比例)[^，,。；;！？!?\n]{0,8}\d+\s*%"),
 )
 # 合规句里也会出现「不构成买入建议」这类否定表述，不能当成交易指令。
 NEGATION_MARKERS = (
     "不构成", "不提供", "不建议", "不是", "并非", "不等于", "不涉及",
-    "不视为", "不包含", "不代表", "无需", "没有", "不计", "不作",
+    "不视为", "不包含", "不代表", "不计", "不作",
 )
+CLAUSE_DELIMITERS = "，,。；;！？!?\n"
 
 
 AFFIRMATIVE_VERBS = ("建议", "应当", "应该", "可以", "考虑")
@@ -1136,8 +1268,9 @@ def _last_affirmative(before: str) -> int:
 
 
 def _is_negated(text: str, start: int, end: int) -> bool:
-    """否定只覆盖本句内、且其后没有再次出现建议动词的动作。"""
-    sentence_left = max(text.rfind(char, 0, start) for char in "。；\n") + 1
+    """否定只覆盖同一分句内、且其后没有再次出现建议动词的动作。"""
+    _ = end
+    sentence_left = max(text.rfind(char, 0, start) for char in CLAUSE_DELIMITERS) + 1
     before = text[sentence_left:start]
     negation = max((before.rfind(marker) for marker in NEGATION_MARKERS), default=-1)
     if negation < 0:
@@ -1167,18 +1300,28 @@ def advice_respects_boundaries(text: str) -> bool:
     return True
 
 
+def _advice_pair_is_valid(short_text: str, detail_text: str, row: dict[str, Any]) -> bool:
+    clean_short = str(short_text or "").strip()
+    clean_detail = str(detail_text or "").strip()
+    if not clean_short or not clean_detail:
+        return False
+    merged = f"{clean_short}\n{clean_detail}"
+    return advice_numbers_are_consistent(merged, row) and advice_respects_boundaries(merged)
+
+
 def validated_advice(short_text: str, detail_text: str, row: dict[str, Any], fallback_short: str,
                      fallback_detail: str, *, notify: bool = True) -> tuple[str, str]:
-    merged = f"{short_text}\n{detail_text}"
-    if not advice_numbers_are_consistent(merged, row) or not advice_respects_boundaries(merged):
+    clean_short = str(short_text or "").strip()
+    clean_detail = str(detail_text or "").strip()
+    if not _advice_pair_is_valid(clean_short, clean_detail, row):
         if notify:
             show_notice_once(
                 f"ai_advice_boundary_{row['代码']}",
-                f"{row['基金名称']} 的 AI 文本引用了不一致的数据或越出解释边界，已改用本地校验文案。",
+                f"{row['基金名称']} 的 AI 文本缺少完整段落、引用了不一致的数据或越出解释边界，已改用本地校验文案。",
                 "warning",
             )
         return fallback_short, ensure_ai_disclaimer(fallback_detail)
-    return short_text or fallback_short, ensure_ai_disclaimer(detail_text or fallback_detail)
+    return clean_short, ensure_ai_disclaimer(clean_detail)
 
 
 def parse_qwen_advice_pair(text: str) -> tuple[str, str]:
@@ -1190,23 +1333,44 @@ def parse_qwen_advice_pair(text: str) -> tuple[str, str]:
     return short_text, detail_text
 
 
+_LOG_SECRET_PATTERNS = (
+    re.compile(r"(?i)bearer\s+[^\s'\"、，。）)]+"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{6,}\b"),
+    re.compile(r"(?i)(?:api[_-]?key|token|secret)\s*[:=]\s*[^\s'\"、，。）)]+"),
+)
+
+
+def _scrub_secret(text: str, secret: str = "") -> str:
+    cleaned = str(text or "")
+    raw_secret = str(secret or "").strip()
+    if len(raw_secret) >= 4:
+        cleaned = cleaned.replace(raw_secret, "<已脱敏密钥>")
+    for pattern in _LOG_SECRET_PATTERNS:
+        cleaned = pattern.sub("<已脱敏密钥>", cleaned)
+    return cleaned
+
+
 def get_dashscope_api_key() -> str:
-    session_key = st.session_state.get("dashscope_api_key", "").strip()
-    if session_key:
-        return session_key
+    if _has_streamlit_ctx():
+        session_key = str(st.session_state.get("dashscope_api_key", "")).strip()
+        if session_key:
+            return session_key
     env_key = os.getenv("DASHSCOPE_API_KEY", "").strip()
     if env_key:
         return env_key
-    try:
-        return str(st.secrets.get("DASHSCOPE_API_KEY", "")).strip()
-    except Exception:
-        return ""
+    if _has_streamlit_ctx():
+        try:
+            return str(st.secrets.get("DASHSCOPE_API_KEY", "")).strip()
+        except Exception:
+            return ""
+    return ""
 
 
 def get_glm_api_key() -> str:
-    session_key = st.session_state.get("glm_api_key", "").strip()
-    if session_key:
-        return session_key
+    if _has_streamlit_ctx():
+        session_key = str(st.session_state.get("glm_api_key", "")).strip()
+        if session_key:
+            return session_key
     return os.getenv("GLM_API_KEY", "").strip()
 
 
@@ -1254,6 +1418,8 @@ def call_qwen_advice_pair(
             timeout=10.0,
             max_retries=0,
         )
+        recovery_val = to_float(row.get("最大回撤修复天数"))
+        recovery_text = f"{fmt_num(recovery_val, 0)} 天" if math.isfinite(recovery_val) else "不可用"
         prompt = f"""
 请基于以下基金数据，输出中文数据解释。你不是投资顾问，不承诺收益。
 基金名称：{row["基金名称"]}
@@ -1265,7 +1431,7 @@ def call_qwen_advice_pair(
 近1年超额收益率：{fmt_pct(to_float(row.get("近1年超额收益率")))}
 近1年最大回撤：{fmt_pct(to_float(row["近1年最大回撤"]))}
 近1年年化波动率：{fmt_pct(to_float(row.get("近1年年化波动率")))}
-最大回撤修复天数：{fmt_num(to_float(row.get("最大回撤修复天数")), 0)} 天
+最大回撤修复天数：{recovery_text}
 夏普比率：{fmt_num(to_float(row["近1年夏普比率"]))}
 综合评分：{fmt_score(row["综合评分(0-10)"])}
 晨星评级：{row["晨星评级"]}
@@ -1293,16 +1459,20 @@ def call_qwen_advice_pair(
             temperature=0.3,
             max_tokens=800,
         )
-        text = response.choices[0].message.content.strip()
+        text = (response.choices[0].message.content or "").strip()
         if text:
             short_text, detail_text = parse_qwen_advice_pair(text)
-            result = validated_advice(short_text, detail_text, row, mock_short, mock_detail,
-                                      notify=api_key_override is None)
-            mode = "local_fallback" if result == (mock_short, ensure_ai_disclaimer(mock_detail)) else "ai"
+            is_valid_ai = _advice_pair_is_valid(short_text, detail_text, row)
+            result = validated_advice(
+                short_text, detail_text, row, mock_short, mock_detail,
+                notify=api_key_override is None,
+            )
+            mode = "ai" if is_valid_ai else "local_fallback"
             return (*result, mode) if return_status else result
     except Exception as exc:
+        safe_exc = _scrub_secret(str(exc), api_key)
         if api_key_override is None:
-            show_notice_once("qwen_call_failed", f"AI 调用失败，已使用本地 mock 建议：{exc}", "warning")
+            show_notice_once("qwen_call_failed", f"AI 调用失败，已使用本地 mock 建议：{safe_exc}", "warning")
 
     result = (mock_short, ensure_ai_disclaimer(mock_detail))
     return (*result, "local_fallback") if return_status else result
@@ -1319,7 +1489,7 @@ def analyze_fund(
     name = fund["name"]
     fund_type = classify_fund(name)
     benchmark_key = benchmark_for_fund(name, fund_type)
-    nav_df, nav_provenance = fetch_nav_history_with_provenance(code)
+    nav_df, nav_provenance = load_nav_history_cached(code, 460, refresh_token)
     if nav_provenance.source == "模拟数据":
         # 数据源全部失败时统一走模拟净值分支：不计算指标、不推算持仓、行上明确标记不可用。
         return analyze_fund_with_mock(
@@ -1450,7 +1620,7 @@ def analyze_fund_with_mock(
     }
 
 
-@st.cache_data(ttl=86400, show_spinner="数据加载中，请稍候...")
+@_ttl_lru_cache(ttl=86400)
 def load_data(
     refresh_token: int = 0,
     holdings_json: str = "",
@@ -1648,7 +1818,8 @@ def render_holdings_editor() -> None:
                 return
             st.session_state.holdings = normalize_holdings(updated_holdings)
             st.session_state.synthetic_portfolio = False
-            st.cache_data.clear()
+            st.session_state.auto_update_holdings = False
+            clear_data_caches()
             st.session_state.refresh_token += 1
             st.success("持仓已保存，正在刷新分析结果。")
             st.rerun()
@@ -1656,7 +1827,9 @@ def render_holdings_editor() -> None:
         if c2.button("恢复示例", use_container_width=True):
             st.session_state.holdings = default_holdings()
             st.session_state.synthetic_portfolio = True
-            st.cache_data.clear()
+            st.session_state.holdings_snapshot_date = default_snapshot_date()
+            st.session_state.auto_update_holdings = True
+            clear_data_caches()
             st.session_state.refresh_token += 1
             st.rerun()
 
@@ -1696,15 +1869,17 @@ def highlight_mock_rows(row: pd.Series) -> list[str]:
 
 
 def portfolio_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    scored = [row for row in rows if not math.isnan(to_float(row.get("综合评分(0-10)")))]
+    scored = [row for row in rows if math.isfinite(to_float(row.get("综合评分(0-10)")))]
+    finite_amounts = [v for v in (to_float(row.get("当前持有金额")) for row in rows) if math.isfinite(v)]
+    finite_profits = [v for v in (to_float(row.get("累计收益")) for row in rows) if math.isfinite(v)]
     return {
-        "total_amount": sum(float(row["当前持有金额"]) for row in rows),
-        "total_profit": sum(float(row["累计收益"]) for row in rows),
+        "total_amount": sum(finite_amounts),
+        "total_profit": sum(finite_profits),
         # 全为模拟净值时没有任何可评分基金：返回 None，界面显示“不可用”而不是崩溃或虚构排名。
-        "best": max(scored, key=lambda item: item["综合评分(0-10)"]) if scored else None,
-        "worst": min(scored, key=lambda item: item["综合评分(0-10)"]) if scored else None,
-        "lowest_risk": max(scored, key=lambda item: item.get("风险控制得分") or 0) if scored else None,
-        "avg_score": (sum(float(row["综合评分(0-10)"]) for row in scored) / len(scored)) if scored else None,
+        "best": max(scored, key=lambda item: to_float(item["综合评分(0-10)"])) if scored else None,
+        "worst": min(scored, key=lambda item: to_float(item["综合评分(0-10)"])) if scored else None,
+        "lowest_risk": max(scored, key=lambda item: safe_number_value(item.get("风险控制得分"), 0.0)) if scored else None,
+        "avg_score": (sum(to_float(row["综合评分(0-10)"]) for row in scored) / len(scored)) if scored else None,
         "scored_count": len(scored),
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -1819,7 +1994,7 @@ def selected_funds_radar_chart(rows: list[dict[str, Any]]) -> go.Figure:
     return fig
 
 
-@st.cache_data(ttl=86400, show_spinner="正在加载回测净值...")
+@_ttl_lru_cache(ttl=86400)
 def load_nav_for_backtest(code: str, refresh_token: int = 0) -> tuple[pd.DataFrame, str, str]:
     _ = refresh_token
     if offline_demo_enabled():
@@ -2023,9 +2198,7 @@ def build_markdown_report(rows: list[dict[str, Any]], *, synthetic_portfolio: bo
     ].copy()
     for col in ["近1月收益率", "近1年收益率", "近1年超额收益率", "近1年最大回撤"]:
         table_df[col] = table_df[col].map(lambda x: fmt_pct(to_float(x)))
-    table_df["综合评分(0-10)"] = table_df["综合评分(0-10)"].map(
-        lambda value: "不可用" if pd.isna(value) else f"{float(value):.1f}"
-    )
+    table_df["综合评分(0-10)"] = table_df["综合评分(0-10)"].map(fmt_score)
 
     detail_df = df[
         [
@@ -2060,18 +2233,18 @@ def build_markdown_report(rows: list[dict[str, Any]], *, synthetic_portfolio: bo
     ].copy()
     detail_df["单位净值"] = detail_df["单位净值"].map(lambda x: fmt_num(to_float(x), 4))
     detail_df["快照单位净值"] = detail_df["快照单位净值"].map(lambda x: fmt_num(to_float(x), 4))
-    detail_df["快照持有金额"] = detail_df["快照持有金额"].map(lambda x: f"{to_float(x):.2f}")
-    detail_df["快照持有收益率"] = detail_df["快照持有收益率"].map(lambda x: f"{to_float(x):.2f}%")
+    detail_df["快照持有金额"] = detail_df["快照持有金额"].map(lambda x: fmt_num(to_float(x), 2))
+    detail_df["快照持有收益率"] = detail_df["快照持有收益率"].map(lambda x: fmt_pct(to_float(x)))
     detail_df["近3月收益率"] = detail_df["近3月收益率"].map(lambda x: fmt_pct(to_float(x)))
     for col in ["近1年基准收益率", "近1月超额收益率", "近1年超额收益率", "近1年年化波动率"]:
         detail_df[col] = detail_df[col].map(lambda x: fmt_pct(to_float(x)))
     detail_df["近1年夏普比率"] = detail_df["近1年夏普比率"].map(lambda x: fmt_num(to_float(x), 2))
     detail_df["最大回撤修复天数"] = detail_df["最大回撤修复天数"].map(lambda x: fmt_num(to_float(x), 0))
-    detail_df["当前持有金额"] = detail_df["当前持有金额"].map(lambda x: f"{to_float(x):.2f}")
-    detail_df["当前持有收益率"] = detail_df["当前持有收益率"].map(lambda x: f"{to_float(x):.2f}%")
-    detail_df["累计收益"] = detail_df["累计收益"].map(lambda x: f"{to_float(x):.2f}")
+    detail_df["当前持有金额"] = detail_df["当前持有金额"].map(lambda x: fmt_num(to_float(x), 2))
+    detail_df["当前持有收益率"] = detail_df["当前持有收益率"].map(lambda x: fmt_pct(to_float(x)))
+    detail_df["累计收益"] = detail_df["累计收益"].map(lambda x: fmt_num(to_float(x), 2))
     for col in ["收益能力得分", "风险控制得分", "风险调整收益得分", "稳定性得分", "相对排名得分"]:
-        detail_df[col] = detail_df[col].map(lambda x: fmt_num(to_float(x), 1))
+        detail_df[col] = detail_df[col].map(lambda x: fmt_score(x, 1))
     detail_df["净值来源信息"] = df["净值来源信息"]
     detail_df["基准来源信息"] = df["基准来源信息"]
 
@@ -2143,18 +2316,23 @@ def build_html_report(rows: list[dict[str, Any]], *, synthetic_portfolio: bool =
     scatter_html = scatter_chart(chart_rows).to_html(full_html=False, include_plotlyjs="cdn", config={"responsive": True})
     radar_html = selected_funds_radar_chart(chart_rows).to_html(full_html=False, include_plotlyjs="cdn", config={"responsive": True})
 
+    def _score_badge(row: dict[str, Any]) -> str:
+        score_val = to_float(row.get("综合评分(0-10)"))
+        score_part = f"{score_val:.1f} / 10" if math.isfinite(score_val) else "不可用"
+        return f"{score_part} · {html_escape(str(row.get('晨星评级', '不可用')))}"
+
     table_rows = "\n".join(
         f"""
         <tr class="{'mock-row' if row.get("数据来源") == "模拟数据" else ''}">
-          <td>{row["基金名称"]}</td><td>{str(row["代码"]).zfill(6)}</td><td>{row["基金类型"]}</td>
-          <td>{row.get("比较基准", "沪深300")}</td>
+          <td>{html_escape(str(row["基金名称"]))}</td><td>{html_escape(str(row["代码"]).zfill(6))}</td><td>{html_escape(str(row["基金类型"]))}</td>
+          <td>{html_escape(str(row.get("比较基准", "沪深300")))}</td>
           <td>{fmt_pct(to_float(row["近1月收益率"]))}</td><td>{fmt_pct(to_float(row["近1年收益率"]))}</td>
           <td>{fmt_pct(to_float(row.get("近1年超额收益率")))}</td>
           <td>{fmt_pct(to_float(row["近1年最大回撤"]))}</td><td>{fmt_score(row["综合评分(0-10)"])}</td>
-          <td>{row["晨星评级"]}</td><td>{row["数据来源"]}</td>
+          <td>{html_escape(str(row["晨星评级"]))}</td><td>{html_escape(str(row["数据来源"]))}</td>
           <td>{html_escape(_provenance_text(row, "净值来源信息"))}</td>
           <td>{html_escape(_provenance_text(row, "基准来源信息"))}</td>
-          <td>{row["AI建议"]}</td>
+          <td>{html_escape(str(row["AI建议"]))}</td>
         </tr>
         """
         for row in sorted_rows
@@ -2163,34 +2341,34 @@ def build_html_report(rows: list[dict[str, Any]], *, synthetic_portfolio: bool =
         f"""
         <section class="card">
           <div class="card-head">
-            <div><h3>{row["基金名称"]}</h3><p>{str(row["代码"]).zfill(6)} · {row["基金类型"]} · {row["数据来源"]}</p></div>
-            <strong>{fmt_score(row["综合评分(0-10)"])} / 10 · {row["晨星评级"]}</strong>
+            <div><h3>{html_escape(str(row["基金名称"]))}</h3><p>{html_escape(str(row["代码"]).zfill(6))} · {html_escape(str(row["基金类型"]))} · {html_escape(str(row["数据来源"]))}</p></div>
+            <strong>{_score_badge(row)}</strong>
           </div>
           <div class="dims">
             <span>收益 {fmt_score(row.get("收益能力得分"))}</span><span>风险 {fmt_score(row.get("风险控制得分"))}</span>
             <span>风险调整 {fmt_score(row.get("风险调整收益得分"))}</span><span>稳定 {fmt_score(row.get("稳定性得分"))}</span>
             <span>排名 {fmt_score(row.get("相对排名得分"))}</span>
           </div>
-          <pre>{row["详细AI建议"]}</pre>
+          <pre>{html_escape(str(row["详细AI建议"]))}</pre>
         </section>
         """
         for row in sorted_rows
     )
     mock_warning = ""
     if any(row.get("数据来源") == "模拟数据" for row in sorted_rows):
-        names = "、".join(row["基金名称"] for row in sorted_rows if row.get("数据来源") == "模拟数据")
+        names = "、".join(html_escape(str(row["基金名称"])) for row in sorted_rows if row.get("数据来源") == "模拟数据")
         mock_warning = f'<div class="warning">注意：以下基金使用模拟数据，仅用于流程验证：{names}</div>'
     if any(row.get("数据来源") == "本地冻结样本" for row in sorted_rows):
-        names = "、".join(row["基金名称"] for row in sorted_rows
+        names = "、".join(html_escape(str(row["基金名称"])) for row in sorted_rows
                           if row.get("数据来源") == "本地冻结样本")
         mock_warning += f'<div class="warning">注意：以下基金使用冻结的公开净值快照，不是实时行情：{names}</div>'
     portfolio_warning = '<div class="warning">持仓为虚构合成示例，仅演示组合分析流程。</div>' if synthetic_portfolio else ""
 
     best_row = summary["best"]
     risk_row = summary["lowest_risk"]
-    _best_name = best_row["基金名称"] if best_row else "不可用"
+    _best_name = html_escape(str(best_row["基金名称"])) if best_row else "不可用"
     _best_score = f"{fmt_score(best_row['综合评分(0-10)'])} 分" if best_row else "指标不足"
-    _risk_name = risk_row["基金名称"] if risk_row else "不可用"
+    _risk_name = html_escape(str(risk_row["基金名称"])) if risk_row else "不可用"
     _risk_score = f"风险控制 {fmt_score(risk_row['风险控制得分'])}" if risk_row else "指标不足"
     return f"""<!doctype html>
 <html lang="zh-CN">
@@ -2304,7 +2482,7 @@ def render_holding_snapshot_settings() -> tuple[str, bool]:
         ):
             st.session_state.auto_update_holdings = auto_update
             st.session_state.holdings_snapshot_date = snapshot_date_text
-            st.cache_data.clear()
+            clear_data_caches()
             st.session_state.refresh_token += 1
             st.rerun()
         st.caption("自动更新只估算净值涨跌带来的持仓变化；新增申购、赎回、手续费和现金分红仍需手动调整持仓。")
@@ -2357,13 +2535,13 @@ def main() -> None:
         if c1.button("应用 Key", use_container_width=True):
             st.session_state.glm_api_key = glm_key_input.strip()
             st.session_state.dashscope_api_key = api_key_input.strip()
-            st.cache_data.clear()
+            clear_data_caches()
             st.session_state.refresh_token += 1
             st.rerun()
         if c2.button("清除 Key", use_container_width=True):
             st.session_state.glm_api_key = ""
             st.session_state.dashscope_api_key = ""
-            st.cache_data.clear()
+            clear_data_caches()
             st.session_state.refresh_token += 1
             st.rerun()
         if get_glm_api_key():
@@ -2409,7 +2587,7 @@ def main() -> None:
         st.sidebar.info("当前筛选无数据，无法导出。")
 
     if st.sidebar.button("刷新数据", use_container_width=True):
-        st.cache_data.clear()
+        clear_data_caches()
         st.session_state.refresh_token += 1
         st.rerun()
 
@@ -2478,11 +2656,11 @@ def main() -> None:
             st.markdown(
                 f"""
                 <div class="hint-card">
-                  <strong>{row["基金名称"]}</strong>
-                  <div class="small-muted">类型：{row["基金类型"]} ｜ 基准：{row.get("比较基准", "沪深300")} ｜ 数据来源：{row["数据来源"]} ｜ 最新净值日期：{row["最新净值日期"]}</div>
+                  <strong>{html_escape(str(row["基金名称"]))}</strong>
+                  <div class="small-muted">类型：{html_escape(str(row["基金类型"]))} ｜ 基准：{html_escape(str(row.get("比较基准", "沪深300")))} ｜ 数据来源：{html_escape(str(row["数据来源"]))} ｜ 最新净值日期：{html_escape(str(row["最新净值日期"]))}</div>
                   <div class="small-muted">{html_escape(_provenance_text(row, "净值来源信息"))}</div>
                   <div class="small-muted">{html_escape(_provenance_text(row, "基准来源信息"))}</div>
-                  <div class="small-muted">{row.get("持仓更新说明", "")}</div>
+                  <div class="small-muted">{html_escape(str(row.get("持仓更新说明", "")))}</div>
                 </div>
                 """,
                 unsafe_allow_html=True,

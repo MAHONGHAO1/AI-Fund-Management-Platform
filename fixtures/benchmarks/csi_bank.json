@@ -3,6 +3,8 @@
  "kind": "benchmark_nav",
  "key": "中证银行",
  "as_of": "2026-11-18",
+ "window_years": 5,
+ "capped": true,
  "row_count": 1211,
  "rows_sha256": "ae01ba69f6f57c55a05cedab32d8249dc14ae6329f2db38a5a1e7a162e7b3bf1",
  "source": {

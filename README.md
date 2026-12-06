@@ -2,9 +2,9 @@
 
 > **个人早期数据溯源练手项目**（2026 年 5 月–11 月）：在把同样思路做成具身数据门禁 [RoboData](https://github.com/MAHONGHAO1/Embodied-AI-Data-Processing-Platform) 之前，先用基金净值场景验证「数据源留痕、区间不足标不可用、回退状态显式展示」。
 
-v0.6.1 · React + TypeScript · FastAPI · Python 3.12 · Node.js 24 · 本地单用户
+v0.6.2 · React + TypeScript · FastAPI · Python 3.12 · Node.js 24 · 本地单用户
 
-[![tests](https://github.com/MAHONGHAO1/AI-Fund-Management-Platform/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/AI-Fund-Management-Platform/actions/workflows/tests.yml) [![release](https://img.shields.io/badge/release-v0.6.1-blue.svg)](https://github.com/MAHONGHAO1/AI-Fund-Management-Platform/releases/tag/v0.6.1) [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE) [![demo](https://img.shields.io/badge/demo-mahonghao1.github.io%2Fdemo-1677ff.svg)](https://mahonghao1.github.io/demo/)
+[![tests](https://github.com/MAHONGHAO1/AI-Fund-Management-Platform/actions/workflows/tests.yml/badge.svg)](https://github.com/MAHONGHAO1/AI-Fund-Management-Platform/actions/workflows/tests.yml) [![release](https://img.shields.io/badge/release-v0.6.2-blue.svg)](https://github.com/MAHONGHAO1/AI-Fund-Management-Platform/releases/tag/v0.6.2) [![license](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE) [![demo](https://img.shields.io/badge/demo-mahonghao1.github.io%2Fdemo-1677ff.svg)](https://mahonghao1.github.io/demo/)
 
 ![v0.6.0 组合总览：虚构合成持仓、冻结公开净值来源、数据日期与右侧检视](docs/screenshots/app_v0.6.0.png)
 

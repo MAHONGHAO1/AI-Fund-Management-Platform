@@ -227,6 +227,52 @@ def test_reports_never_print_nan_literal():
 
 def test_fmt_score_turns_non_finite_into_unavailable():
     assert fund.fmt_score(float("nan")) == "不可用"
+    assert fund.fmt_score(float("inf")) == "不可用"
     assert fund.fmt_score(None) == "不可用"
     assert fund.fmt_score("") == "不可用"
     assert fund.fmt_score(6.25) == "6.2"
+
+
+def test_markdown_and_html_reports_handle_none_fields_and_escape_html():
+    row = fund.analyze_fund_with_mock(
+        {"code": "000001", "name": "<script>alert(1)</script>"},
+        fund.make_mock_nav("000001"),
+        "数据源不可用",
+        {"000001": {"amount": 500.0, "hold_ret": 0.0, "cum_profit": 0.0}},
+    )
+    row["AI建议"] = "<img src=x onerror=alert(2)>"
+    row["详细AI建议"] = "<b>bold</b>"
+    fund.apply_composite_scores([row])
+    public_rows = fund_service.public_value([row])
+    public_rows[0]["快照持有金额"] = None
+    public_rows[0]["当前持有收益率"] = None
+
+    markdown = fund.build_markdown_report(public_rows)
+    html = fund.build_html_report(public_rows)
+    assert "nan" not in markdown.lower()
+    assert "<script>alert(1)</script>" not in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "<img src=x onerror=alert(2)>" not in html
+    assert "不可用 / 10" not in html
+
+
+def test_analysis_summary_and_safe_error_scrub_overflow_paths_and_secrets():
+    summary = fund_service.analysis_summary([
+        {"当前持有金额": 1e308, "累计收益": 1e308, "综合评分(0-10)": float("inf"), "数据来源": "东方财富"},
+        {"当前持有金额": 1e308, "累计收益": 1e308, "综合评分(0-10)": None, "数据来源": "东方财富"},
+    ])
+    assert summary["total_amount"] is None
+    assert summary["total_profit"] is None
+    assert summary["average_score"] is None
+
+    msg = _safe_error(
+        RuntimeError("fail C:/Users/ma/a.json /tmp/x.csv /etc/hosts Bearer sk-abcdef123456"),
+        "建议生成暂不可用",
+        secret="my-custom-key",
+    )
+    assert "C:/Users" not in msg
+    assert "/tmp/x.csv" not in msg
+    assert "/etc/hosts" not in msg
+    assert "sk-abcdef123456" not in msg
+    assert "<本机路径>" in msg
+    assert "<已脱敏密钥>" in msg

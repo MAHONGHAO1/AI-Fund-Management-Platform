@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
-  - name: 在线展示页
+  - name: Fund Lens 静态离线演示
+    url: https://mahonghao1.github.io/demo/
+    about: 先看当前版本的静态界面演示、数据来源展示与能力边界
+  - name: 作品集总览页
     url: https://mahonghao1.github.io/
-    about: 先看当前版本的静态截图、验收证据与能力边界
-  - name: RoboData 项目深度页
-    url: https://mahonghao1.github.io/robodata/
-    about: 四相机时间轴、质检报告与数据范围的图文说明
+    about: 查看 Fund Lens 与同系列项目的验收证据与边界说明
