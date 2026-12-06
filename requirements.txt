@@ -491,9 +491,9 @@ starlette==1.10.0 \
     # via
     #   fastapi
     #   streamlit
-streamlit==1.67.0 \
-    --hash=sha256:58159dae1199212250bfa5fbba0740996129003266c2c37d465151ef76c48f3b \
-    --hash=sha256:f29da87c443bfbdfc52738616e3d65745d438e718da8faf69e2be0da1e52ce64
+streamlit==1.68.0 \
+    --hash=sha256:b2948b95574fcd2b70471b81d2fbade50ee1a5b56aefb914516940207b775381 \
+    --hash=sha256:c8801d954f35dc7428bfa6caf19f341b90e0646862da6bfd12e94144f0b2ba59
     # via fund-lens
 tabulate==0.10.0 \
     --hash=sha256:e2cfde8f79420f6deeffdeda9aaec3b6bc5abce947655d17ac662b126e48a60d \
